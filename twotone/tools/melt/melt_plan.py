@@ -68,13 +68,13 @@ class MeltPlan:
         targets: list[input_validation.InputValidationTarget] = []
         for item, group_index, group in planned_groups:
             input_files = group.input_files
-            multiple_candidates = len(item.groups) > 1
+            multiple_episodes = len(item.groups) > 1
             for path in input_files.paths:
                 reference = f"#{input_files.id_for(path)}"
                 if include_context:
                     context = item.title
-                    if multiple_candidates:
-                        context += f", candidate #{group_index}"
+                    if multiple_episodes:
+                        context += f", episode #{group_index}"
                     reference += f" ({context})"
                 if group.video_streams is None and group.audio_streams is None:
                     stream_indices = None
@@ -112,7 +112,7 @@ class MeltPlan:
 
         planned_items = [item for item in self.items if item.groups]
         if not planned_items:
-            logger.info("No suitable candidates found for melting.")
+            logger.info("No suitable input groups found for melting.")
             return
 
         total_outputs = sum(len(item.groups) for item in planned_items)
