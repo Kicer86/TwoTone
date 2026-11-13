@@ -89,6 +89,89 @@ class MeltAnalyzerTest(TwoToneTestCase):
         self.assertIs(matcher.call_args.kwargs["media_analysis_session"], session)
         matcher.return_value.has_identical_timeline_content.assert_called_once_with()
 
+    def test_duration_mismatch_reports_completed_alignment_precheck(self):
+        base_path = "/base.mkv"
+        source_path = "/source.mkv"
+        tracks = {
+            base_path: {"video": [{"length": 6000}]},
+            source_path: {"video": [{"length": 7000}]},
+        }
+
+        with self.assertLogs(self.logger, "INFO") as logs:
+            requirements = self.analyzer._find_alignment_requirements(
+                tracks,
+                {base_path: 2, source_path: 1},
+                [VideoStreamRef(base_path, 0, 0, None)],
+                [AudioStreamRef(source_path, 1, 1, None)],
+                [],
+            )
+
+        self.assertEqual(requirements, [AlignmentRequirement(
+            source_path,
+            "Video length mismatch between #1 and #2 "
+            "(use --allow-video-timeline-mismatch).",
+        )])
+        self.assertEqual(logs.output, [
+            f"INFO:{self.logger.name}:Video alignment required: file #1 -> "
+            "base video #2; durations differ "
+            "(00:00:07,000 vs 00:00:06,000).",
+        ])
+
+    def test_equal_duration_match_reports_completed_alignment_precheck(self):
+        base_path = "/base.mkv"
+        source_path = "/source.mkv"
+        tracks = {
+            base_path: {"video": [{"length": 6000}]},
+            source_path: {"video": [{"length": 6000}]},
+        }
+
+        with patch.object(
+            self.analyzer,
+            "_videos_have_identical_timeline",
+            return_value=True,
+        ), self.assertLogs(self.logger, "INFO") as logs:
+            requirements = self.analyzer._find_alignment_requirements(
+                tracks,
+                {base_path: 2, source_path: 1},
+                [VideoStreamRef(base_path, 0, 0, None)],
+                [AudioStreamRef(source_path, 1, 1, None)],
+                [],
+            )
+
+        self.assertEqual(requirements, [])
+        self.assertEqual(logs.output, [
+            f"INFO:{self.logger.name}:Video alignment not required: file #1 "
+            "matches base video #2 at sampled timestamps.",
+        ])
+
+    def test_equal_duration_mismatch_reports_inconclusive_sample_check(self):
+        base_path = "/base.mkv"
+        source_path = "/source.mkv"
+        tracks = {
+            base_path: {"video": [{"length": 6000}]},
+            source_path: {"video": [{"length": 6000}]},
+        }
+
+        with patch.object(
+            self.analyzer,
+            "_videos_have_identical_timeline",
+            return_value=False,
+        ), self.assertLogs(self.logger, "INFO") as logs:
+            requirements = self.analyzer._find_alignment_requirements(
+                tracks,
+                {base_path: 2, source_path: 1},
+                [VideoStreamRef(base_path, 0, 0, None)],
+                [AudioStreamRef(source_path, 1, 1, None)],
+                [],
+            )
+
+        self.assertEqual(len(requirements), 1)
+        self.assertEqual(logs.output, [
+            f"INFO:{self.logger.name}:Video alignment required: file #1 -> "
+            "base video #2; the equal-duration sample check did not confirm "
+            "identical timelines.",
+        ])
+
 
     @staticmethod
     def _make_mkvmerge_info(**overrides):
@@ -579,10 +662,12 @@ class MeltAnalyzerTest(TwoToneTestCase):
             self.analyzer,
             "_find_alignment_requirements",
             return_value=[AlignmentRequirement(source_path, "Video length mismatch")],
-        ):
-            plan, issue = self.analyzer._analyze_group(MeltGroupPlan(
-                input_files=MeltInputFiles((base_path, source_path)),
-            ))
+        ), self.assertLogs(self.logger, "INFO") as logged:
+            plan, issue = self.analyzer._analyze_group(
+                MeltGroupPlan(
+                    input_files=MeltInputFiles((base_path, source_path)),
+                ),
+            )
 
         self.assertIsNone(issue)
         self.assertIsNotNone(plan)
@@ -593,6 +678,11 @@ class MeltAnalyzerTest(TwoToneTestCase):
             request.features == media_analysis.MediaAnalysisFeature.MATCHING
             for request in requests
         ))
+        self.assertIn(
+            "Full content matching is required during processing: "
+            "file #2 -> base video #1.",
+            logged.output[0],
+        )
 
 class MeltInputFilesTest(unittest.TestCase):
     def test_assigns_stable_one_based_ids_and_formats_paths_from_inputs(self):
