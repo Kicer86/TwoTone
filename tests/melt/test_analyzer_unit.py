@@ -744,10 +744,14 @@ class MeltAnalyzerTest(TwoToneTestCase):
         self.assertEqual(
             [request.label for request in plan.media_analysis_requests],
             [
-                "Transformers — episode 1/16: 01 - More Than Meets the Eye — input #1",
-                "Transformers — episode 1/16: 01 - More Than Meets the Eye — input #2",
+                "Transformers — episode #1 — input #1",
+                "Transformers — episode #1 — input #2",
             ],
         )
+        self.assertTrue(all(
+            group.output_name not in request.label
+            for request in plan.media_analysis_requests
+        ))
 
 class MeltInputFilesTest(unittest.TestCase):
     def test_assigns_stable_one_based_ids_and_formats_paths_from_inputs(self):

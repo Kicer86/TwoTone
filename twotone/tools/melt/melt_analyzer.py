@@ -565,12 +565,9 @@ class MeltAnalyzer:
                 matching_paths = [video_streams[0].path] + [requirement.path for requirement in requirements]
                 if title is not None and episode_number is not None and episode_count is not None:
                     if episode_count > 1:
-                        matching_context = (
-                            f"{title} — episode {episode_number}/{episode_count}: "
-                            f"{group.output_name}"
-                        )
+                        matching_context = f"{title} — episode #{episode_number}"
                     else:
-                        matching_context = f"{title}: {group.output_name}"
+                        matching_context = title
                 else:
                     matching_context = None
                 media_analysis_requests = [
