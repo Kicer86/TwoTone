@@ -84,6 +84,8 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
             matcher_type.call_args.kwargs["media_analysis_session"],
             media_analysis_session,
         )
+        self.assertEqual(matcher_type.call_args.kwargs["lhs_label"], "base file #1")
+        self.assertEqual(matcher_type.call_args.kwargs["rhs_label"], "source file #2")
         # The tolerance is a validation policy; matching never sees it.
         self.assertNotIn("max_temporary_frame_offset", matcher_type.call_args.kwargs)
 

@@ -674,6 +674,10 @@ class MeltAnalyzerTest(TwoToneTestCase):
         assert plan is not None
         requests = plan.media_analysis_requests
         self.assertEqual([request.path for request in requests], [base_path, source_path])
+        self.assertEqual(
+            [request.label for request in requests],
+            ["file #1", "file #2"],
+        )
         self.assertTrue(all(
             request.features == media_analysis.MediaAnalysisFeature.MATCHING
             for request in requests
@@ -682,6 +686,67 @@ class MeltAnalyzerTest(TwoToneTestCase):
             "Full content matching is required during processing: "
             "file #2 -> base video #1.",
             logged.output[0],
+        )
+
+    def test_analyze_group_labels_matching_data_with_episode_and_input_context(self):
+        first_root = os.path.join(self.wd.path, "first")
+        second_root = os.path.join(self.wd.path, "second")
+        base_path = os.path.join(first_root, "episode.mkv")
+        source_path = os.path.join(second_root, "episode.mkv")
+        tracks = {
+            base_path: {
+                "video": [{"tid": 0, "length": 6000, "fps": "25/1"}],
+                "audio": [],
+                "subtitle": [],
+            },
+            source_path: {
+                "video": [{"tid": 0, "length": 7000, "fps": "25/1"}],
+                "audio": [],
+                "subtitle": [],
+            },
+        }
+        details = {path: {"tracks": value, "attachments": []} for path, value in tracks.items()}
+        self.analyzer.allow_video_timeline_mismatch = True
+        group = MeltGroupPlan(
+            input_files=MeltInputFiles(
+                (base_path, source_path),
+                (first_root, second_root),
+            ),
+            output_name="01 - More Than Meets the Eye",
+        )
+
+        with patch.object(
+            self.analyzer,
+            "_probe_inputs",
+            return_value=(details, {base_path: [], source_path: []}, tracks),
+        ), patch.object(
+            StreamsPicker,
+            "pick_streams",
+            return_value=(
+                [VideoStreamRef(base_path, 0, 0, None)],
+                [AudioStreamRef(source_path, 1, 1, "eng")],
+                [],
+            ),
+        ), patch.object(
+            self.analyzer,
+            "_find_alignment_requirements",
+            return_value=[AlignmentRequirement(source_path, "Video length mismatch")],
+        ):
+            plan, issue = self.analyzer._analyze_group(
+                group,
+                title="Transformers",
+                episode_number=1,
+                episode_count=16,
+            )
+
+        self.assertIsNone(issue)
+        assert plan is not None
+        self.assertEqual(
+            [request.label for request in plan.media_analysis_requests],
+            [
+                "Transformers — episode 1/16: 01 - More Than Meets the Eye — input #1",
+                "Transformers — episode 1/16: 01 - More Than Meets the Eye — input #2",
+            ],
         )
 
 class MeltInputFilesTest(unittest.TestCase):
