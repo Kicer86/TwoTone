@@ -42,17 +42,17 @@ class MeltAnalyzerTest(TwoToneTestCase):
             allow_video_timeline_mismatch=False,
         )
 
-    def test_multiple_candidate_input_mapping_includes_the_candidate_number(self):
+    def test_series_input_mapping_includes_the_episode_number(self):
         input_files = MeltInputFiles(["/media/a.mkv", "/media/b.mkv"])
 
         with self.assertLogs(self.logger, "INFO") as logs:
             self.analyzer._log_group_inputs(
                 "Movie",
                 input_files,
-                candidate_number=2,
+                episode_number=2,
             )
 
-        self.assertIn("Title Movie, candidate #2: input files:", logs.output[0])
+        self.assertIn("Title Movie, episode #2: input files:", logs.output[0])
         self.assertIn("#1: /media/a.mkv", logs.output[1])
         self.assertIn("#2: /media/b.mkv", logs.output[2])
 

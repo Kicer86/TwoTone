@@ -81,7 +81,13 @@ class MeltAnalyzer:
             skipped_groups: list[MeltGroupPlan] = []
             groups_iter: Iterable[MeltGroupPlan]
             if len(groups) > 1:
-                groups_iter = tqdm(groups, desc="Candidates", unit="set", position=1, **generic_utils.get_tqdm_defaults())
+                groups_iter = tqdm(
+                    groups,
+                    desc="Episodes",
+                    unit="episode",
+                    position=1,
+                    **generic_utils.get_tqdm_defaults(),
+                )
             else:
                 groups_iter = groups
 
@@ -89,7 +95,7 @@ class MeltAnalyzer:
                 self._log_group_inputs(
                     title,
                     group.input_files,
-                    candidate_number=group_index if len(groups) > 1 else None,
+                    episode_number=group_index if len(groups) > 1 else None,
                 )
 
                 # analysis for group
@@ -415,13 +421,13 @@ class MeltAnalyzer:
         title: str,
         input_files: MeltInputFiles,
         *,
-        candidate_number: int | None = None,
+        episode_number: int | None = None,
     ) -> None:
-        if candidate_number is not None:
+        if episode_number is not None:
             self.logger.info(
-                "Title %s, candidate #%d: input files:",
+                "Title %s, episode #%d: input files:",
                 title,
-                candidate_number,
+                episode_number,
             )
         else:
             self.logger.info("Title %s: input files:", title)
