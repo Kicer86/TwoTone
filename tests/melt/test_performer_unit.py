@@ -215,6 +215,22 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
 
         self.assertEqual(group.base_duration_ms, 6000)
 
+    def test_process_duplicates_logs_episode_context_and_input_mapping(self):
+        source_path = "/library/Movie.mp4"
+
+        with self.assertLogs("test.MeltPerformer", "INFO") as logged:
+            self._process_single_source_plan(
+                source_path,
+                {"video": [(source_path, 0, 0, None)]},
+                [_StreamEntry("video", 0, source_path, None)],
+            )
+
+        output = "\n".join(logged.output)
+        self.assertIn("Processing title: Title (1 episode)", output)
+        self.assertIn("Episode 1/1: Movie", output)
+        self.assertIn("Inputs:", output)
+        self.assertIn("#1: /library/Movie.mp4", output)
+
     def test_process_duplicates_rejects_output_aliasing_input(self):
         performer = self._make_performer()
         title_dir = os.path.join(performer.output_dir, "Title")

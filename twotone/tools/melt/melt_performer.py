@@ -111,13 +111,36 @@ class MeltPerformer:
             title = item.title
             groups = item.groups
 
-            self.logger.info("Processing title: %s (%d group(s))", title, len(groups))
+            episode_word = "episode" if len(groups) == 1 else "episodes"
+            self.logger.info(
+                "Processing title: %s (%d %s)",
+                title,
+                len(groups),
+                episode_word,
+            )
 
-            for group in tqdm(groups, desc="Videos", unit="video", **generic_utils.get_tqdm_defaults(), position=1):
+            for episode_number, group in enumerate(
+                tqdm(
+                    groups,
+                    desc="Episodes",
+                    unit="episode",
+                    **generic_utils.get_tqdm_defaults(),
+                    position=1,
+                ),
+                start=1,
+            ):
                 self.interruption.check_for_stop()
 
                 input_files = group.input_files
                 file_ids = input_files.ids
+                self.logger.info(
+                    "Episode %d/%d: %s",
+                    episode_number,
+                    len(groups),
+                    group.output_name,
+                )
+                self.logger.info("  Inputs:")
+                input_files.render(self.logger, prefix="    ")
 
                 # Use analysis results
                 video_streams = group.video_streams or ()

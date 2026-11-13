@@ -100,7 +100,12 @@ class MeltAnalyzer:
 
                 # analysis for group
                 try:
-                    analyzed_group, issue = self._analyze_group(group)
+                    analyzed_group, issue = self._analyze_group(
+                        group,
+                        title=title,
+                        episode_number=group_index,
+                        episode_count=len(groups),
+                    )
                 except UnsupportedMeltInputError as err:
                     analyzed_group = None
                     issue = str(err)
@@ -509,16 +514,27 @@ class MeltAnalyzer:
         self,
         path: str,
         file_id: int,
+        *,
+        context: str | None = None,
+        input_id: int | None = None,
     ) -> media_analysis.MediaAnalysisRequest:
+        source_label = (
+            f"input #{input_id}" if input_id is not None else f"file #{file_id}"
+        )
+        label = f"{context} — {source_label}" if context is not None else source_label
         return media_analysis.MediaAnalysisRequest(
             path=path,
-            label=f"#{file_id}",
+            label=label,
             features=media_analysis.MediaAnalysisFeature.MATCHING,
         )
 
     def _analyze_group(
         self,
         group: MeltGroupPlan,
+        *,
+        title: str | None = None,
+        episode_number: int | None = None,
+        episode_count: int | None = None,
     ) -> tuple[MeltGroupPlan | None, str | None]:
         files = group.input_files.paths
         ids = group.input_files.ids
@@ -547,8 +563,23 @@ class MeltAnalyzer:
         if requirements:
             if self.allow_video_timeline_mismatch:
                 matching_paths = [video_streams[0].path] + [requirement.path for requirement in requirements]
+                if title is not None and episode_number is not None and episode_count is not None:
+                    if episode_count > 1:
+                        matching_context = (
+                            f"{title} — episode {episode_number}/{episode_count}: "
+                            f"{group.output_name}"
+                        )
+                    else:
+                        matching_context = f"{title}: {group.output_name}"
+                else:
+                    matching_context = None
                 media_analysis_requests = [
-                    self._matching_request(path, ids[path])
+                    self._matching_request(
+                        path,
+                        ids[path],
+                        context=matching_context,
+                        input_id=group.input_files.input_id_for(path),
+                    )
                     for path in matching_paths
                 ]
                 base_file_id = ids[video_streams[0].path]

@@ -262,11 +262,16 @@ class SourceAligner:
         video_path_base = group.base_video.path
         lhs_id = group.file_ids[video_path_base]
         rhs_id = group.file_ids[source_path]
-        self.logger.info("Matching video content: #%d - #%d", lhs_id, rhs_id)
+        self.logger.info(
+            "Matching video content: source file #%d -> base file #%d",
+            rhs_id,
+            lhs_id,
+        )
         matcher = PairMatcher(
             self.interruption, mwd, video_path_base, source_path,
             self.logger.getChild("PairMatcher"),
-            lhs_label=f"#{lhs_id}", rhs_label=f"#{rhs_id}",
+            lhs_label=f"base file #{lhs_id}",
+            rhs_label=f"source file #{rhs_id}",
             cache=self.cache,
             media_analysis_session=self.media_analysis,
         )
