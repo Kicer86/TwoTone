@@ -1,3 +1,4 @@
+import logging
 import os
 import unittest
 from unittest.mock import Mock, patch
@@ -470,7 +471,29 @@ class MeltAnalyzerTest(TwoToneTestCase):
             self.analyzer.analyze_duplicates({}, display_roots=(input_dir,))
 
         relative_path = os.path.join("nested", "input.mkv")
-        self.assertTrue(any(f"#1: {relative_path}" in message for message in logged.output))
+        self.assertTrue(any(
+            f"#1 (input #1): {relative_path}" in message
+            for message in logged.output
+        ))
+
+    def test_analyze_duplicates_lists_manual_input_sources_once(self):
+        first_input = os.path.join(self.wd.path, "first")
+        second_input = os.path.join(self.wd.path, "second")
+
+        with (
+            patch.object(self.analyzer, "_prepare_duplicates_set", return_value=[]),
+            self.assertLogs(self.logger, level="INFO") as logged,
+        ):
+            self.analyzer.analyze_duplicates(
+                {},
+                display_roots=(first_input, second_input),
+            )
+
+        self.assertEqual(logged.output, [
+            f"INFO:{self.logger.name}:Input sources:",
+            f"INFO:{self.logger.name}:  input #1: {first_input}",
+            f"INFO:{self.logger.name}:  input #2: {second_input}",
+        ])
 
     @parameterized.expand([
         ("content_mismatch_without_flag", "Video content mismatch", False),
@@ -581,6 +604,12 @@ class MeltInputFilesTest(unittest.TestCase):
         self.assertEqual(files.id_for("/media/first.mkv"), 1)
         self.assertEqual(files.id_for("/media/input/nested/second.mkv"), 2)
         self.assertEqual(files.reference("/media/input/nested/second.mkv"), "file #2")
+        self.assertEqual(files.input_id_for("/media/first.mkv"), 1)
+        self.assertEqual(
+            files.input_id_for("/media/input/nested/second.mkv"),
+            2,
+        )
+        self.assertIsNone(files.input_id_for("/net/library/third.mkv"))
         self.assertEqual(files.display_path("/media/first.mkv"), "/media/first.mkv")
         self.assertEqual(
             files.display_path("/media/input/nested/second.mkv"),
@@ -592,6 +621,24 @@ class MeltInputFilesTest(unittest.TestCase):
             "/media/input/nested/second.mkv": 2,
             "/net/library/third.mkv": 3,
         })
+
+    def test_render_distinguishes_same_named_files_from_different_inputs(self):
+        files = MeltInputFiles(
+            [
+                "/media/first/episode.mkv",
+                "/media/second/episode.mkv",
+            ],
+            display_roots=["/media/first", "/media/second"],
+        )
+        logger = logging.getLogger("MeltInputFilesTest")
+
+        with self.assertLogs(logger, level="INFO") as logged:
+            files.render(logger)
+
+        self.assertEqual(logged.output, [
+            "INFO:MeltInputFilesTest:#1 (input #1): episode.mkv",
+            "INFO:MeltInputFilesTest:#2 (input #2): episode.mkv",
+        ])
 
 
 if __name__ == "__main__":
