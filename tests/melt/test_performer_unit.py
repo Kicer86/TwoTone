@@ -226,11 +226,12 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             )
 
         output = "\n".join(logged.output)
-        self.assertIn("Processing title: Title (1 episode)", output)
-        self.assertIn("Episode 1/1: Movie", output)
+        self.assertIn("Processing title: Title (1 output)", output)
+        self.assertIn("Output 1/1: Movie", output)
+        self.assertNotIn("Episode 1/1", output)
         self.assertIn("Inputs:", output)
         self.assertIn("#1: /library/Movie.mp4", output)
-        self.assertIn("Output: Title/Movie.mkv", output)
+        self.assertIn("Destination: Title/Movie.mkv", output)
 
     def test_process_duplicates_rejects_output_aliasing_input(self):
         performer = self._make_performer()
