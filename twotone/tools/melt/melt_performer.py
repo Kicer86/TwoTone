@@ -136,11 +136,9 @@ class MeltPerformer:
                 input_files = group.input_files
                 file_ids = input_files.ids
                 self.logger.info(
-                    "%s %d/%d: %s",
+                    "%s #%d",
                     group_label,
                     group_number,
-                    len(groups),
-                    group.output_name,
                 )
                 self.logger.info("  Inputs:")
                 input_files.render(self.logger, prefix="    ")

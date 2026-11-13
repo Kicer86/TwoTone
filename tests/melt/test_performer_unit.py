@@ -227,7 +227,8 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
 
         output = "\n".join(logged.output)
         self.assertIn("Processing title: Title (1 output)", output)
-        self.assertIn("Output 1/1: Movie", output)
+        self.assertIn("Output #1", output)
+        self.assertNotIn("Output #1: Movie", output)
         self.assertNotIn("Episode 1/1", output)
         self.assertIn("Inputs:", output)
         self.assertIn("#1: /library/Movie.mp4", output)
