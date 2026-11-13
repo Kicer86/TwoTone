@@ -520,7 +520,7 @@ class MediaAnalysisSession:
         if purposes == ["decode validation"]:
             return f"Checking input {label} for decoding errors"
         if purposes == ["timeline matching"]:
-            return f"Analyzing input {label} for timeline matching"
+            return f"Preparing timeline data: {label}"
         if purposes == ["sample comparison"]:
             return f"Sampling input {label} for comparison"
         return f"Analyzing input {label}"

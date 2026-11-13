@@ -175,7 +175,11 @@ class RuntimeVersionTest(unittest.TestCase):
                 media_analysis_session,
             )
             media_analysis_session.fulfill.assert_called_once_with(
-                request,
+                media_analysis.MediaAnalysisRequest(
+                    path=input_path,
+                    label="file 1/1 — #1",
+                    features=media_analysis.MediaAnalysisFeature.MATCHING,
+                ),
                 raise_on_error=True,
             )
             validator.return_value.validate.assert_called_once_with((
@@ -206,29 +210,70 @@ class RuntimeVersionTest(unittest.TestCase):
         tool = _TestTool(_TestPlan(set()), requests)
         context = Mock()
 
-        twotone._prepare_media_analysis_for_perform(
-            tool,
-            tool.plan,
-            context,
-            {"ffmpeg"},
-            logging.getLogger("MediaAnalysisAggregationTest"),
-        )
+        with self.assertLogs("MediaAnalysisAggregationTest", "INFO") as logged:
+            twotone._prepare_media_analysis_for_perform(
+                tool,
+                tool.plan,
+                context,
+                {"ffmpeg"},
+                logging.getLogger("MediaAnalysisAggregationTest"),
+            )
 
         self.assertEqual(
             [call.args[0] for call in context.media_analysis.fulfill.call_args_list],
             [
                 media_analysis.MediaAnalysisRequest(
                     path=first_path,
-                    label="#1, #2",
+                    label="file 1/2 — #1, #2",
                     features=media_analysis.MediaAnalysisFeature.MATCHING,
                 ),
-                requests[1],
+                media_analysis.MediaAnalysisRequest(
+                    path=second_path,
+                    label="file 2/2 — #3",
+                    features=media_analysis.MediaAnalysisFeature.VALIDATE_STREAMS,
+                ),
             ],
         )
         self.assertTrue(all(
             call.kwargs == {"raise_on_error": True}
             for call in context.media_analysis.fulfill.call_args_list
         ))
+        output = "\n".join(logged.output)
+        self.assertIn("Preparing media data for 2 files.", output)
+        self.assertIn("Preparing media data: file 1/2 — #1, #2", output)
+        self.assertIn("Preparing media data: file 2/2 — #3", output)
+        self.assertIn("Media data ready: 2 files prepared.", output)
+
+    def test_prepare_matching_analysis_describes_timeline_stage(self):
+        request = media_analysis.MediaAnalysisRequest(
+            path="/media/episode.mkv",
+            label="Series — episode 1/2: Pilot — input #1",
+            features=media_analysis.MediaAnalysisFeature.MATCHING,
+        )
+        tool = _TestTool(_TestPlan(set()), (request,))
+        context = Mock()
+
+        with self.assertLogs("TimelinePreparationTest", "INFO") as logged:
+            twotone._prepare_media_analysis_for_perform(
+                tool,
+                tool.plan,
+                context,
+                {"ffmpeg"},
+                logging.getLogger("TimelinePreparationTest"),
+            )
+
+        prepared_request = context.media_analysis.fulfill.call_args.args[0]
+        self.assertEqual(
+            prepared_request.label,
+            "file 1/1 — Series — episode 1/2: Pilot — input #1",
+        )
+        output = "\n".join(logged.output)
+        self.assertIn("Preparing timeline data for 1 file.", output)
+        self.assertIn(
+            "Preparing timeline data: file 1/1 — Series — episode 1/2: Pilot — input #1",
+            output,
+        )
+        self.assertIn("Timeline data ready: 1 file prepared.", output)
 
     def test_live_executor_prepares_media_analysis_immediately_before_perform(self):
         import tempfile

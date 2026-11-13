@@ -403,7 +403,7 @@ class MediaAnalysisSessionTest(unittest.TestCase):
             ),
             (
                 media_analysis.MediaAnalysisFeature.MATCHING,
-                "Analyzing input #1 for timeline matching",
+                "Preparing timeline data: #1",
             ),
             (
                 media_analysis.MediaAnalysisFeature.IDENTITY_SAMPLES,

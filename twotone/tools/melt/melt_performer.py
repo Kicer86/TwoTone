@@ -159,6 +159,7 @@ class MeltPerformer:
                     output,
                     set(input_files.paths) | required_input_files,
                 )
+                self.logger.info("  Output: %s", self._display_path(output))
 
                 output_parent = os.path.dirname(output)
                 os.makedirs(output_parent, exist_ok=True)
