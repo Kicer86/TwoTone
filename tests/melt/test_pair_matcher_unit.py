@@ -2432,6 +2432,18 @@ class PairMatcherUnitTest(unittest.TestCase):
         pm.cache.load_scene_frames.assert_called_once()
         pm.cache.save_scene_frames.assert_not_called()
 
+    def test_scene_extraction_does_not_log_selected_frame_counts_as_progress(self):
+        pm = self._make_pm_with_frames([0, 40, 80], [0, 40, 80])
+
+        with patch.object(pm, "_extract_scene_frames_for"), \
+             self.assertLogs(pm.logger, level="DEBUG") as captured:
+            pm._extract_scene_frames([40], [40])
+
+        self.assertFalse(any(
+            "Selective extraction" in line
+            for line in captured.output
+        ))
+
     def test_scene_normalization_preserves_existing_frames_and_only_adds_missing(self):
         pm = self._make_pm_with_frames([0, 40, 80], [0])
         pm.lhs.all_frames[80]["path"] = None
@@ -2675,7 +2687,9 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch.object(pm, '_extract_scene_frames') as extract, \
              patch.object(pm, '_normalize_extracted') as normalize, \
              patch.object(pm, '_make_pairs') as match, \
+             patch('twotone.tools.melt.pair_matcher.tqdm') as tqdm, \
              self.assertLogs(pm.logger, level='DEBUG') as logs:
+            progress = tqdm.return_value.__enter__.return_value
             pm.lhs.normalized_frames = dict(pm.lhs.all_frames)
             pm.rhs.normalized_frames = dict(pm.rhs.all_frames)
             refined = pm._refine_global_linear_discontinuities(
@@ -2697,6 +2711,17 @@ class PairMatcherUnitTest(unittest.TestCase):
         match.assert_not_called()
         extract.assert_not_called()
         normalize.assert_not_called()
+        tqdm.assert_called_once_with(
+            total=None,
+            desc="Refining suspicious regions: #1 ↔ #2",
+            unit="region",
+            **generic_utils.get_tqdm_defaults(),
+        )
+        progress.update.assert_called_once_with(1)
+        progress.set_postfix.assert_called_once_with(
+            {"pending": 0, "new matches": 0},
+            refresh=False,
+        )
         self.assertEqual(
             [call.args[0] for call in select.call_args_list],
             [pm.lhs.path, pm.rhs.path],
