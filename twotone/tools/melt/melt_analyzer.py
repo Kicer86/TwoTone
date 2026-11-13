@@ -65,6 +65,11 @@ class MeltAnalyzer:
         *,
         display_roots: tuple[str, ...] = (),
     ) -> list[MeltTitlePlan]:
+        if display_roots:
+            self.logger.info("Input sources:")
+            for input_id, display_root in enumerate(display_roots, start=1):
+                self.logger.info("  input #%d: %s", input_id, display_root)
+
         base_plan = self._prepare_duplicates_set(duplicates, display_roots)
 
         analysis_plan: list[MeltTitlePlan] = []
