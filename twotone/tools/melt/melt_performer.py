@@ -111,19 +111,21 @@ class MeltPerformer:
             title = item.title
             groups = item.groups
 
-            episode_word = "episode" if len(groups) == 1 else "episodes"
+            is_series = len(groups) > 1
+            group_word = "episodes" if is_series else "output"
+            group_label = "Episode" if is_series else "Output"
             self.logger.info(
                 "Processing title: %s (%d %s)",
                 title,
                 len(groups),
-                episode_word,
+                group_word,
             )
 
-            for episode_number, group in enumerate(
+            for group_number, group in enumerate(
                 tqdm(
                     groups,
-                    desc="Episodes",
-                    unit="episode",
+                    desc=group_label + "s",
+                    unit=group_label.lower(),
                     **generic_utils.get_tqdm_defaults(),
                     position=1,
                 ),
@@ -134,8 +136,9 @@ class MeltPerformer:
                 input_files = group.input_files
                 file_ids = input_files.ids
                 self.logger.info(
-                    "Episode %d/%d: %s",
-                    episode_number,
+                    "%s %d/%d: %s",
+                    group_label,
+                    group_number,
                     len(groups),
                     group.output_name,
                 )
@@ -159,7 +162,7 @@ class MeltPerformer:
                     output,
                     set(input_files.paths) | required_input_files,
                 )
-                self.logger.info("  Output: %s", self._display_path(output))
+                self.logger.info("  Destination: %s", self._display_path(output))
 
                 output_parent = os.path.dirname(output)
                 os.makedirs(output_parent, exist_ok=True)
