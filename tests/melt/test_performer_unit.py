@@ -64,11 +64,12 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
                 output_file.write(b"muxed")
             return _FAKE_PROCESS_OK
 
-        with patch.object(performer, "_prepare_stream_entries", return_value=prepared), \
+        with patch.object(performer, "_prepare_stream_entries", return_value=prepared) as prepare_streams, \
              patch.object(process_utils, "start_process", side_effect=run_mkvmerge), \
              patch.object(video_utils, "validate_media_output"):
             performer.process_duplicates(plan)
 
+        self.assertEqual(prepare_streams.call_args.kwargs["context_label"], "output #1")
         return captured_args
 
     @staticmethod
@@ -211,9 +212,11 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
                 {base_path: 1},
                 files_details,
                 (),
+                "episode #4",
             )
 
         self.assertEqual(group.base_duration_ms, 6000)
+        self.assertEqual(group.context_label, "episode #4")
 
     def test_process_duplicates_logs_episode_context_and_input_mapping(self):
         source_path = "/library/Movie.mp4"

@@ -54,6 +54,7 @@ class AlignmentGroup:
     base_audio_end_ms: int | None = None
     files_details: Mapping[str, Any] = field(default_factory=dict)
     alignment_paths: frozenset[str] = frozenset()
+    context_label: str | None = None
     # Validated PairMatcher mappings by source path, filled before any track
     # is aligned.
     aligned_sources: dict[str, SegmentsMappingResult] = field(default_factory=dict)
@@ -249,6 +250,7 @@ class SourceAligner:
                 rhs_id=file_ids[source_path],
                 max_temporary_frame_offset=self.max_temporary_frame_offset,
                 logger=self.logger,
+                context_label=group.context_label,
             )
         group.aligned_sources[source_path] = matching
 

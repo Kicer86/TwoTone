@@ -30,6 +30,7 @@ def validate_mapping(
     rhs_id: int,
     max_temporary_frame_offset: float,
     logger: logging.Logger,
+    context_label: str | None = None,
 ) -> None:
     """Raise ``RuntimeError`` unless *matching* is safe to align *consumer*.
 
@@ -59,9 +60,10 @@ def validate_mapping(
             matching,
             unresolved,
             max_temporary_frame_offset,
-            lhs_label=lhs_label,
-            rhs_label=rhs_label,
+            lhs_label=f"base file #{lhs_id}",
+            rhs_label=f"source file #{rhs_id}",
             logger=logger,
+            context_label=context_label,
         )
 
     if matching.timing_discontinuities:
@@ -167,8 +169,16 @@ def _refuse_content_discontinuities(
     lhs_label: str,
     rhs_label: str,
     logger: logging.Logger,
+    context_label: str | None,
 ) -> None:
     """Dump and log the unresolved regions, then raise the user-facing error."""
+    pair_label = f"{lhs_label} ↔ {rhs_label}"
+    failure_context = (
+        f"{context_label}: {pair_label}"
+        if context_label is not None
+        else pair_label
+    )
+    logger.error("Content matching failed for %s.", failure_context)
     groups = matching_analysis.group_content_discontinuities(discontinuities)
     suggested_temporary_offsets: list[int] = []
     for group in groups:
@@ -182,7 +192,7 @@ def _refuse_content_discontinuities(
         if matching.dump_content_discontinuities is not None
         else None
     )
-    raise RuntimeError(debug_routines.unresolved_content_discontinuities_error(
+    error = debug_routines.unresolved_content_discontinuities_error(
         logger,
         groups,
         matching.lhs_all_frames,
@@ -193,4 +203,7 @@ def _refuse_content_discontinuities(
         compensation_tolerance_frames=matching_analysis.MAX_GLOBAL_LINEAR_STEP_ERROR_FRAMES,
         suggested_temporary_offsets=suggested_temporary_offsets,
         debug_path=debug_path,
-    ))
+    )
+    raise RuntimeError(
+        f"Content matching failed for {failure_context}. {error}"
+    )
