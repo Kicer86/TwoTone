@@ -41,6 +41,7 @@ class MappingValidationTest(unittest.TestCase):
         lhs_id: int = 1,
         rhs_id: int = 2,
         max_temporary_frame_offset: float = mapping_validation.DEFAULT_MAX_TEMPORARY_FRAME_OFFSET,
+        context_label: str | None = None,
     ) -> None:
         mapping_validation.validate_mapping(
             matching,
@@ -49,6 +50,7 @@ class MappingValidationTest(unittest.TestCase):
             rhs_id=rhs_id,
             max_temporary_frame_offset=max_temporary_frame_offset,
             logger=logging.getLogger("test.mapping_validation"),
+            context_label=context_label,
         )
 
     def test_accepts_continuous_mapping(self):
@@ -170,6 +172,7 @@ class MappingValidationTest(unittest.TestCase):
                 ),
                 lhs_id=2,
                 rhs_id=1,
+                context_label="episode #4",
             )
         dump.assert_called_once_with(list(gaps))
 
@@ -177,19 +180,24 @@ class MappingValidationTest(unittest.TestCase):
             message for message in captured.output
             if "Local frame-sequence difference" in message
         )
+        self.assertTrue(any(
+            "Content matching failed for episode #4: "
+            "base file #2 ↔ source file #1." in message
+            for message in captured.output
+        ))
         self.assertIn(
             "first and last matched frames use the same 1-frame offset "
-            "(#2 = #1 + 1)",
+            "(base file #2 = source file #1 + 1)",
             summary,
         )
         self.assertIn("inside this range the match shifts by 5 frames", summary)
         self.assertIn(
-            "#2: frames 59307-59601; "
+            "base file #2: frames 59307-59601; "
             "00:41:13,639-00:41:25,901 (2473639-2485901 ms)",
             summary,
         )
         self.assertIn(
-            "#1: frames 59306-59600; "
+            "source file #1: frames 59306-59600; "
             "00:41:13,558-00:41:25,821 (2473558-2485821 ms)",
             summary,
         )
@@ -199,6 +207,11 @@ class MappingValidationTest(unittest.TestCase):
             for message in captured.output
         ))
         self.assertIn("Inspect the reported region", str(raised.exception))
+        self.assertIn(
+            "Content matching failed for episode #4: "
+            "base file #2 ↔ source file #1.",
+            str(raised.exception),
+        )
         self.assertIn(details_path, str(raised.exception))
         self.assertIn(
             "--max-temporary-frame-offset 5",

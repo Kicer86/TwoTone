@@ -178,6 +178,7 @@ class MeltPerformer:
                         file_ids,
                         files_details,
                         alignment_paths=group.alignment_paths,
+                        context_label=f"{group_label.lower()} #{group_number}",
                     )
 
                     # Video, audio, then subtitles; within each type
@@ -540,6 +541,7 @@ class MeltPerformer:
         file_ids: dict[str, int],
         files_details: Mapping[str, Any],
         alignment_paths: Iterable[str],
+        context_label: str | None = None,
     ) -> AlignmentGroup:
         base_video = video_streams[0]
         return AlignmentGroup(
@@ -561,6 +563,7 @@ class MeltPerformer:
             ),
             files_details=files_details,
             alignment_paths=frozenset(alignment_paths),
+            context_label=context_label,
         )
 
     def _prepare_stream_entries(
@@ -572,6 +575,7 @@ class MeltPerformer:
         file_ids: dict[str, int],
         files_details: Mapping[str, Any] | None = None,
         alignment_paths: Iterable[str] = (),
+        context_label: str | None = None,
     ) -> _PreparedStreams:
         self.timeline.set_input_file_ids(file_ids)
         group = self._group_context(
@@ -580,6 +584,7 @@ class MeltPerformer:
             file_ids,
             files_details or {},
             alignment_paths,
+            context_label,
         )
         self.aligner.align_sources(group, audio_streams, subtitle_streams)
         entries = self._prepare_video_entries(video_streams)

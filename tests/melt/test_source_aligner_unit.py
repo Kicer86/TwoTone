@@ -99,6 +99,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
             base_video=VideoStreamRef(base_path, 0, 0, None),
             base_duration_ms=6000,
             files_details=_video_details(source_path, 6000),
+            context_label="episode #4",
         )
         matching = SegmentsMappingResult(
             mapping=[(0, 0), (6000, 6000)],
@@ -119,6 +120,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
             rhs_id=2,
             max_temporary_frame_offset=5.0,
             logger=aligner.logger,
+            context_label="episode #4",
         )
         self.assertIs(group.aligned_sources[source_path], matching)
 
