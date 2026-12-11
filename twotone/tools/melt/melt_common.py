@@ -1,7 +1,6 @@
 import logging
 import os
 import re
-
 from dataclasses import dataclass
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal, NamedTuple, TypedDict
@@ -79,7 +78,7 @@ class MeltInputFiles:
     def reference(self, path: str) -> str:
         return f"file #{self.id_for(path)}"
 
-    def display_path(self, path: str) -> str:
+    def _display_root_for(self, path: str) -> str | None:
         path_abs = os.path.abspath(path)
         containing_inputs = []
         for display_root in self.display_roots:
@@ -91,15 +90,42 @@ class MeltInputFiles:
                 continue
 
         if containing_inputs:
-            closest_input = max(containing_inputs, key=lambda candidate: len(os.path.abspath(candidate)))
-            relative_path = os.path.relpath(path_abs, os.path.abspath(closest_input))
+            return max(
+                containing_inputs,
+                key=lambda candidate: len(os.path.abspath(candidate)),
+            )
+        return None
+
+    def input_id_for(self, path: str) -> int | None:
+        display_root = self._display_root_for(path)
+        if display_root is None:
+            return None
+        return self.display_roots.index(display_root) + 1
+
+    def display_path(self, path: str) -> str:
+        display_root = self._display_root_for(path)
+        if display_root is not None:
+            relative_path = os.path.relpath(
+                os.path.abspath(path),
+                os.path.abspath(display_root),
+            )
             if relative_path != ".":
                 return relative_path
         return path
 
     def render(self, logger: logging.Logger, prefix: str = "") -> None:
         for path in self.paths:
-            logger.info("%s#%d: %s", prefix, self.id_for(path), self.display_path(path))
+            input_id = self.input_id_for(path)
+            input_context = (
+                f" (input #{input_id})" if input_id is not None else ""
+            )
+            logger.info(
+                "%s#%d%s: %s",
+                prefix,
+                self.id_for(path),
+                input_context,
+                self.display_path(path),
+            )
 
 
 class VideoStreamRef(NamedTuple):

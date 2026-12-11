@@ -111,13 +111,37 @@ class MeltPerformer:
             title = item.title
             groups = item.groups
 
-            self.logger.info("Processing title: %s (%d group(s))", title, len(groups))
+            is_series = len(groups) > 1
+            group_word = "episodes" if is_series else "output"
+            group_label = "Episode" if is_series else "Output"
+            self.logger.info(
+                "Processing title: %s (%d %s)",
+                title,
+                len(groups),
+                group_word,
+            )
 
-            for group in tqdm(groups, desc="Videos", unit="video", **generic_utils.get_tqdm_defaults(), position=1):
+            for group_number, group in enumerate(
+                tqdm(
+                    groups,
+                    desc=group_label + "s",
+                    unit=group_label.lower(),
+                    **generic_utils.get_tqdm_defaults(),
+                    position=1,
+                ),
+                start=1,
+            ):
                 self.interruption.check_for_stop()
 
                 input_files = group.input_files
                 file_ids = input_files.ids
+                self.logger.info(
+                    "%s #%d",
+                    group_label,
+                    group_number,
+                )
+                self.logger.info("  Inputs:")
+                input_files.render(self.logger, prefix="    ")
 
                 # Use analysis results
                 video_streams = group.video_streams or ()
@@ -136,6 +160,7 @@ class MeltPerformer:
                     output,
                     set(input_files.paths) | required_input_files,
                 )
+                self.logger.info("  Destination: %s", self._display_path(output))
 
                 output_parent = os.path.dirname(output)
                 os.makedirs(output_parent, exist_ok=True)
@@ -153,6 +178,7 @@ class MeltPerformer:
                         file_ids,
                         files_details,
                         alignment_paths=group.alignment_paths,
+                        context_label=f"{group_label.lower()} #{group_number}",
                     )
 
                     # Video, audio, then subtitles; within each type
@@ -515,6 +541,7 @@ class MeltPerformer:
         file_ids: dict[str, int],
         files_details: Mapping[str, Any],
         alignment_paths: Iterable[str],
+        context_label: str | None = None,
     ) -> AlignmentGroup:
         base_video = video_streams[0]
         return AlignmentGroup(
@@ -536,6 +563,7 @@ class MeltPerformer:
             ),
             files_details=files_details,
             alignment_paths=frozenset(alignment_paths),
+            context_label=context_label,
         )
 
     def _prepare_stream_entries(
@@ -547,6 +575,7 @@ class MeltPerformer:
         file_ids: dict[str, int],
         files_details: Mapping[str, Any] | None = None,
         alignment_paths: Iterable[str] = (),
+        context_label: str | None = None,
     ) -> _PreparedStreams:
         self.timeline.set_input_file_ids(file_ids)
         group = self._group_context(
@@ -555,6 +584,7 @@ class MeltPerformer:
             file_ids,
             files_details or {},
             alignment_paths,
+            context_label,
         )
         self.aligner.align_sources(group, audio_streams, subtitle_streams)
         entries = self._prepare_video_entries(video_streams)

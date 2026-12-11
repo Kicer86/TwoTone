@@ -41,6 +41,7 @@ class MappingValidationTest(unittest.TestCase):
         lhs_id: int = 1,
         rhs_id: int = 2,
         max_temporary_frame_offset: float = mapping_validation.DEFAULT_MAX_TEMPORARY_FRAME_OFFSET,
+        context_label: str | None = None,
     ) -> None:
         mapping_validation.validate_mapping(
             matching,
@@ -49,6 +50,7 @@ class MappingValidationTest(unittest.TestCase):
             rhs_id=rhs_id,
             max_temporary_frame_offset=max_temporary_frame_offset,
             logger=logging.getLogger("test.mapping_validation"),
+            context_label=context_label,
         )
 
     def test_accepts_continuous_mapping(self):
@@ -56,25 +58,36 @@ class MappingValidationTest(unittest.TestCase):
 
     def test_refuses_generic_content_gap(self):
         with self.assertLogs("test.mapping_validation", level="ERROR"), \
-             self.assertRaisesRegex(
-                 RuntimeError,
-                 "holes in the scene sequence.*patching subtitle across",
-             ):
+             self.assertRaises(RuntimeError) as raised:
             self._validate(
                 _matching(generic_content_discontinuities=(GAP,)),
                 consumer="subtitle",
+                context_label="output #3",
             )
+        self.assertIn(
+            "Content matching failed for output #3: "
+            "base file #1 ↔ source file #2.",
+            str(raised.exception),
+        )
+        self.assertIn(
+            "holes in the scene sequence", str(raised.exception),
+        )
 
     def test_timing_step_is_reported_before_content_gaps(self):
         with self.assertLogs("test.mapping_validation", level="ERROR"), \
-             self.assertRaisesRegex(
-                 RuntimeError,
-                 "Unsupported audio timeline discontinuity.*PTS step",
-             ):
+             self.assertRaises(RuntimeError) as raised:
             self._validate(_matching(
                 timing_discontinuities=(TIMING_STEP,),
                 generic_content_discontinuities=(GAP,),
-            ))
+            ), context_label="episode #4")
+        self.assertIn(
+            "Content matching failed for episode #4: "
+            "base file #1 ↔ source file #2.",
+            str(raised.exception),
+        )
+        self.assertIn(
+            "Unsupported audio timeline discontinuity", str(raised.exception),
+        )
 
     def test_temporary_frame_offset_limit_allows_only_compensated_excursion(self):
         lhs_timestamps = [0, 1000, 2000, 3000]
@@ -170,6 +183,7 @@ class MappingValidationTest(unittest.TestCase):
                 ),
                 lhs_id=2,
                 rhs_id=1,
+                context_label="episode #4",
             )
         dump.assert_called_once_with(list(gaps))
 
@@ -177,19 +191,24 @@ class MappingValidationTest(unittest.TestCase):
             message for message in captured.output
             if "Local frame-sequence difference" in message
         )
+        self.assertTrue(any(
+            "Content matching failed for episode #4: "
+            "base file #2 ↔ source file #1." in message
+            for message in captured.output
+        ))
         self.assertIn(
             "first and last matched frames use the same 1-frame offset "
-            "(#2 = #1 + 1)",
+            "(base file #2 = source file #1 + 1)",
             summary,
         )
         self.assertIn("inside this range the match shifts by 5 frames", summary)
         self.assertIn(
-            "#2: frames 59307-59601; "
+            "base file #2: frames 59307-59601; "
             "00:41:13,639-00:41:25,901 (2473639-2485901 ms)",
             summary,
         )
         self.assertIn(
-            "#1: frames 59306-59600; "
+            "source file #1: frames 59306-59600; "
             "00:41:13,558-00:41:25,821 (2473558-2485821 ms)",
             summary,
         )
@@ -199,6 +218,11 @@ class MappingValidationTest(unittest.TestCase):
             for message in captured.output
         ))
         self.assertIn("Inspect the reported region", str(raised.exception))
+        self.assertIn(
+            "Content matching failed for episode #4: "
+            "base file #2 ↔ source file #1.",
+            str(raised.exception),
+        )
         self.assertIn(details_path, str(raised.exception))
         self.assertIn(
             "--max-temporary-frame-offset 5",
@@ -247,11 +271,20 @@ class MappingValidationTest(unittest.TestCase):
             (MappingRelation.GENERIC, [(0, 0), (30000, 45000), (60000, 90000)]),
         ):
             with self.subTest(relation=relation), \
-                 self.assertRaisesRegex(
-                     RuntimeError,
-                     "Cannot align audio: .* #2 plays at (0.400|1.500)x the speed of #1",
-                 ):
-                self._validate(_matching(mapping=mapping, relation=relation))
+                 self.assertRaises(RuntimeError) as raised:
+                self._validate(
+                    _matching(mapping=mapping, relation=relation),
+                    context_label="output #3",
+                )
+            self.assertIn(
+                "Content matching failed for output #3: "
+                "base file #1 ↔ source file #2.",
+                str(raised.exception),
+            )
+            self.assertRegex(
+                str(raised.exception),
+                "Cannot align audio: .* #2 plays at (0.400|1.500)x the speed of #1",
+            )
 
     def test_implausible_speed_is_reported_before_content_gaps(self):
         with self.assertRaisesRegex(RuntimeError, "most likely matched incorrectly"):
@@ -263,8 +296,14 @@ class MappingValidationTest(unittest.TestCase):
             ))
 
     def test_refuses_empty_mapping(self):
-        with self.assertRaisesRegex(RuntimeError, "no shared video timeline mapping"):
-            self._validate(_matching(mapping=[]))
+        with self.assertRaises(RuntimeError) as raised:
+            self._validate(_matching(mapping=[]), context_label="output #3")
+        self.assertIn(
+            "Content matching failed for output #3: "
+            "base file #1 ↔ source file #2.",
+            str(raised.exception),
+        )
+        self.assertIn("no shared video timeline mapping", str(raised.exception))
 
 
 if __name__ == "__main__":

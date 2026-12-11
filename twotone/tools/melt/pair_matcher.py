@@ -9,6 +9,7 @@ from typing import NamedTuple
 
 import numpy as np
 from sklearn.linear_model import LinearRegression, RANSACRegressor
+from tqdm import tqdm
 
 from ..utils import generic_utils, image_utils, media_analysis
 from . import debug_routines, frame_comparison, matching_analysis
@@ -479,11 +480,10 @@ class PairMatcher:
         scene_changes = analysis.scene_changes_at(self._SCENE_THRESHOLD)
 
         self.logger.info(
-            "[1/6] Scene changes for %s selected from media scan at threshold "
-            "%.6f (%d scenes)",
+            "Scene candidates ready for %s: %d at threshold %.6f",
             label,
-            self._SCENE_THRESHOLD,
             len(scene_changes),
+            self._SCENE_THRESHOLD,
         )
         return list(scene_changes)
 
@@ -510,7 +510,7 @@ class PairMatcher:
         label: str,
     ) -> FramesInfo:
         self.logger.info(
-            "[2/6] Frame probes for %s restored from media scan (%d frames)",
+            "Frame timeline ready for %s: %d frames",
             label,
             len(analysis.frames),
         )
@@ -531,12 +531,6 @@ class PairMatcher:
         scene_margin = 5
         lhs_scene_ranges = self._compute_frame_ranges(lhs_scene_changes, self.lhs.all_frames, margin=scene_margin)
         rhs_scene_ranges = self._compute_frame_ranges(rhs_scene_changes, self.rhs.all_frames, margin=scene_margin)
-
-        self.logger.info(
-            "Selective extraction: %d/%d frames for %s, %d/%d frames for %s",
-            sum(e - s + 1 for s, e in lhs_scene_ranges), len(self.lhs.all_frames), self.lhs.label,
-            sum(e - s + 1 for s, e in rhs_scene_ranges), len(self.rhs.all_frames), self.rhs.label,
-        )
 
         sides = (
             (self.lhs, lhs_scene_changes, lhs_scene_ranges),
@@ -568,7 +562,7 @@ class PairMatcher:
         if initial and self.cache:
             restored = self.cache.load_scene_frames(side.path, side.all_dir, side.all_frames)
             if restored:
-                self.logger.info("[3/6] Scene frames for %s restored from cache", side.label)
+                self.logger.info("Scene samples for %s restored from cache", side.label)
 
         requested = {frame for start, end in scene_ranges for frame in range(start, end + 1)}
         missing = [
@@ -580,7 +574,7 @@ class PairMatcher:
                 side.path, side.all_dir,
                 self._compute_frame_ranges(missing, side.all_frames, margin=0),
                 side.all_frames,
-                f"[3/6] Extracting scene frames: {side.label}",
+                f"Extracting scene samples: {side.label}",
             )
 
             # Restored frames may be symlinks into the cache; replacing that
@@ -642,7 +636,9 @@ class PairMatcher:
             }
             if missing:
                 side.normalized_frames.update(self.frame_comparison.normalize_frames(
-                    missing, side.normalized_dir, desc=f"[4/6] Normalizing: {side.label}",
+                    missing,
+                    side.normalized_dir,
+                    desc=f"Normalizing scene samples: {side.label}",
                 ))
 
         return (
@@ -663,7 +659,7 @@ class PairMatcher:
         debug: DebugRoutines | None = None,
     ) -> list[tuple[int, int]]:
         """Match the initially selected scene frames."""
-        self.logger.info("[5/6] Matching key frames")
+        self.logger.info("Matching scene samples")
         matching_pairs = self._make_pairs(lhs_key_frames, rhs_key_frames)
         matching_pairs = sorted(set(matching_pairs))
         if not matching_pairs:
@@ -1355,48 +1351,66 @@ class PairMatcher:
         )
 
         refined = set(matching_pairs)
+        initial_pair_count = len(refined)
         pending = list(reversed(discontinuities))
         unresolved = []
         # Each rematch consumes at least one previously unselected cached
         # candidate. The finite candidate pool bounds retries even if no new
         # pairs are found; candidate consumption alone never resolves a gap.
-        while pending:
-            self.interruption.check_for_stop()
-            gap = pending.pop()
-            lhs_from, lhs_to, rhs_from, rhs_to, _ = gap
-            lhs_scenes, rhs_scenes, scenes_added = (
-                self._refine_scenes_in_region(
-                    gap,
-                    lhs_scene_changes, rhs_scene_changes,
+        with tqdm(
+            total=None,
+            desc=(
+                f"Refining suspicious regions: {self.lhs.label} ↔ "
+                f"{self.rhs.label}"
+            ),
+            unit="region",
+            **generic_utils.get_tqdm_defaults(),
+        ) as progress:
+            while pending:
+                self.interruption.check_for_stop()
+                gap = pending.pop()
+                lhs_from, lhs_to, rhs_from, rhs_to, _ = gap
+                lhs_scenes, rhs_scenes, scenes_added = (
+                    self._refine_scenes_in_region(
+                        gap,
+                        lhs_scene_changes, rhs_scene_changes,
+                    )
                 )
-            )
-            if scenes_added:
-                self._extract_scene_frames(lhs_scenes, rhs_scenes)
-                lhs_candidates, rhs_candidates = self._normalize_extracted(
-                    lhs_scenes, rhs_scenes,
-                )
-                local_pairs = self._make_pairs(lhs_candidates, rhs_candidates)
-                local_pairs = sorted({
-                    (lhs_from, rhs_from), (lhs_to, rhs_to),
-                    *(pair for pair in local_pairs
-                      if lhs_from < pair[0] < lhs_to
-                      and rhs_from < pair[1] < rhs_to),
-                })
-                if set(local_pairs) - refined:
-                    refined.update(local_pairs)
-                    pending.extend(reversed(find_discontinuities(local_pairs)))
+                if scenes_added:
+                    self._extract_scene_frames(lhs_scenes, rhs_scenes)
+                    lhs_candidates, rhs_candidates = self._normalize_extracted(
+                        lhs_scenes, rhs_scenes,
+                    )
+                    local_pairs = self._make_pairs(lhs_candidates, rhs_candidates)
+                    local_pairs = sorted({
+                        (lhs_from, rhs_from), (lhs_to, rhs_to),
+                        *(pair for pair in local_pairs
+                          if lhs_from < pair[0] < lhs_to
+                          and rhs_from < pair[1] < rhs_to),
+                    })
+                    if set(local_pairs) - refined:
+                        refined.update(local_pairs)
+                        pending.extend(reversed(find_discontinuities(local_pairs)))
+                    else:
+                        # Unchanged anchors imply the same suspected gap. Avoid
+                        # rebuilding full-film coordinates to rediscover it.
+                        pending.append(gap)
                 else:
-                    # Unchanged anchors imply the same suspected gap. Avoid
-                    # rebuilding full-film coordinates to rediscover it.
-                    pending.append(gap)
-            else:
-                unresolved.append(gap)
+                    unresolved.append(gap)
+                progress.update(1)
+                progress.set_postfix(
+                    {
+                        "pending": len(pending),
+                        "new matches": len(refined) - initial_pair_count,
+                    },
+                    refresh=False,
+                )
 
         refined_pairs = sorted(refined)
         self.logger.info(
             "Local scene refinement complete: %d additional matched pair(s), "
             "%d remaining suspicious region(s)",
-            len(refined - set(matching_pairs)),
+            len(refined) - initial_pair_count,
             len(unresolved),
         )
         return refined_pairs
@@ -1646,7 +1660,7 @@ class PairMatcher:
         debug: DebugRoutines,
     ) -> list[tuple[int, int]]:
         """Phase 6: Extract remaining frames and refine boundary pairs."""
-        self.logger.info("[6/6] Refining boundaries")
+        self.logger.info("Refining shared-content boundaries")
 
         sides = (self.lhs, self.rhs)
         lhs_boundary_ranges, rhs_boundary_ranges = (
@@ -1665,7 +1679,7 @@ class PairMatcher:
         for side, boundary_ranges in zip(sides, (lhs_boundary_ranges, rhs_boundary_ranges)):
             self.frame_comparison.extract_frames(
                 side.path, side.boundary_dir, boundary_ranges, side.all_frames,
-                f"[6/6] Extracting boundary frames: {side.label}",
+                f"Extracting boundary samples: {side.label}",
             )
 
         # Normalize the newly extracted boundary frames and merge.
@@ -1679,7 +1693,7 @@ class PairMatcher:
             if new_frames:
                 side.normalized_frames.update(self.frame_comparison.normalize_frames(
                     new_frames, side.normalized_dir, prefix="b_",
-                    desc=f"[6/6] Normalizing boundary: {side.label}",
+                    desc=f"Normalizing boundary samples: {side.label}",
                 ))
 
         return self.boundary_search.refine_generic_boundaries(matching_pairs, debug)

@@ -64,11 +64,12 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
                 output_file.write(b"muxed")
             return _FAKE_PROCESS_OK
 
-        with patch.object(performer, "_prepare_stream_entries", return_value=prepared), \
+        with patch.object(performer, "_prepare_stream_entries", return_value=prepared) as prepare_streams, \
              patch.object(process_utils, "start_process", side_effect=run_mkvmerge), \
              patch.object(video_utils, "validate_media_output"):
             performer.process_duplicates(plan)
 
+        self.assertEqual(prepare_streams.call_args.kwargs["context_label"], "output #1")
         return captured_args
 
     @staticmethod
@@ -211,9 +212,31 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
                 {base_path: 1},
                 files_details,
                 (),
+                "episode #4",
             )
 
         self.assertEqual(group.base_duration_ms, 6000)
+        self.assertEqual(group.context_label, "episode #4")
+
+    def test_process_duplicates_logs_episode_context_and_input_mapping(self):
+        source_path = "/library/Movie.mp4"
+
+        with self.assertLogs("test.MeltPerformer", "INFO") as logged:
+            self._process_single_source_plan(
+                source_path,
+                {"video": [(source_path, 0, 0, None)]},
+                [_StreamEntry("video", 0, source_path, None)],
+            )
+
+        output = "\n".join(logged.output)
+        self.assertIn("Processing title: Title (1 output)", output)
+        self.assertIn("Output #1", output)
+        self.assertNotIn("Output #1: Movie", output)
+        self.assertNotIn("Episode 1/1", output)
+        self.assertIn("Inputs:", output)
+        self.assertIn("#1: /library/Movie.mp4", output)
+        destination = os.path.join("Title", "Movie.mkv")
+        self.assertIn(f"Destination: {destination}", output)
 
     def test_process_duplicates_rejects_output_aliasing_input(self):
         performer = self._make_performer()

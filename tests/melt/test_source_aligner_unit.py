@@ -84,6 +84,8 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
             matcher_type.call_args.kwargs["media_analysis_session"],
             media_analysis_session,
         )
+        self.assertEqual(matcher_type.call_args.kwargs["lhs_label"], "base file #1")
+        self.assertEqual(matcher_type.call_args.kwargs["rhs_label"], "source file #2")
         # The tolerance is a validation policy; matching never sees it.
         self.assertNotIn("max_temporary_frame_offset", matcher_type.call_args.kwargs)
 
@@ -97,6 +99,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
             base_video=VideoStreamRef(base_path, 0, 0, None),
             base_duration_ms=6000,
             files_details=_video_details(source_path, 6000),
+            context_label="episode #4",
         )
         matching = SegmentsMappingResult(
             mapping=[(0, 0), (6000, 6000)],
@@ -117,8 +120,38 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
             rhs_id=2,
             max_temporary_frame_offset=5.0,
             logger=aligner.logger,
+            context_label="episode #4",
         )
         self.assertIs(group.aligned_sources[source_path], matching)
+
+    def test_align_source_adds_group_and_file_context_to_matcher_errors(self):
+        aligner = self._make_source_aligner()
+        base_path = "/media/base.mkv"
+        source_path = "/media/source.mkv"
+        group = AlignmentGroup(
+            file_ids={base_path: 1, source_path: 2},
+            base_video=VideoStreamRef(base_path, 0, 0, None),
+            base_duration_ms=6000,
+            context_label="episode #4",
+        )
+
+        with patch.object(
+                 aligner,
+                 "_pair_match",
+                 side_effect=RuntimeError(
+                     "No matching pairs found between the two files"
+                 ),
+             ), \
+             self.assertLogs("test.SourceAligner", level="ERROR"), \
+             self.assertRaises(RuntimeError) as raised:
+            aligner._align_source(group, source_path, consumer="audio")
+
+        self.assertEqual(
+            str(raised.exception),
+            "Content matching failed for episode #4: "
+            "base file #1 ↔ source file #2. "
+            "No matching pairs found between the two files",
+        )
 
     def test_rejects_temporary_offset_tolerance_below_default(self):
         with self.assertRaisesRegex(ValueError, "at least 2"):
