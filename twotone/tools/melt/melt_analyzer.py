@@ -463,7 +463,15 @@ class MeltAnalyzer:
             file_id = ids[path]
             length = self._pick_primary_video_track(tracks[path]["video"], file_id).get("length")
 
-            if _is_length_mismatch(base_length, length):
+            if base_length is None or length is None:
+                self.logger.info(
+                    "Video alignment precheck skipped for file #%d -> base "
+                    "video #%d because a video duration is unavailable.",
+                    file_id,
+                    base_file_id,
+                )
+                issue = None
+            elif _is_length_mismatch(base_length, length):
                 self.logger.info(
                     "Video alignment required: file #%d -> base video #%d; "
                     "durations differ (%s vs %s).",
@@ -473,14 +481,6 @@ class MeltAnalyzer:
                     generic_utils.ms_to_time(base_length),
                 )
                 issue = f"Video length mismatch between #{file_id} and #{base_file_id} (use --allow-video-timeline-mismatch)."
-            elif base_length is None or length is None:
-                self.logger.info(
-                    "Video alignment precheck skipped for file #%d -> base "
-                    "video #%d because a video duration is unavailable.",
-                    file_id,
-                    base_file_id,
-                )
-                issue = None
             else:
                 if self._videos_have_identical_timeline(
                     base_path,
