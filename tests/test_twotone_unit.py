@@ -275,6 +275,36 @@ class RuntimeVersionTest(unittest.TestCase):
         )
         self.assertIn("Timeline data ready: 1 file prepared.", output)
 
+    def test_prepare_mixed_analysis_describes_media_stage(self):
+        request = media_analysis.MediaAnalysisRequest(
+            path="/media/episode.mkv",
+            label="input #1",
+            features=(
+                media_analysis.MediaAnalysisFeature.MATCHING
+                | media_analysis.MediaAnalysisFeature.VALIDATE_STREAMS
+            ),
+        )
+        tool = _TestTool(_TestPlan(set()), (request,))
+        context = Mock()
+
+        with self.assertLogs("MixedMediaPreparationTest", "INFO") as logged:
+            twotone._prepare_media_analysis_for_perform(
+                tool,
+                tool.plan,
+                context,
+                {"ffmpeg"},
+                logging.getLogger("MixedMediaPreparationTest"),
+            )
+
+        output = "\n".join(logged.output)
+        self.assertIn("Preparing media data for 1 file.", output)
+        self.assertIn(
+            "Preparing media data: file 1/1 — input #1",
+            output,
+        )
+        self.assertIn("Media data ready: 1 file prepared.", output)
+        self.assertNotIn("timeline data", output.lower())
+
     def test_live_executor_prepares_media_analysis_immediately_before_perform(self):
         import tempfile
 

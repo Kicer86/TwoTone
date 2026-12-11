@@ -242,7 +242,7 @@ def _prepare_media_analysis_for_perform(
 
     matching_features = media_analysis.MediaAnalysisFeature.MATCHING
     timeline_stage = bool(requests) and all(
-        request.features & matching_features == matching_features
+        request.features == matching_features
         for request in requests
     )
     stage_name = "timeline data" if timeline_stage else "media data"
