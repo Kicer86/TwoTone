@@ -223,7 +223,16 @@ class SourceAligner:
         # directory, so the verdict is reached while that directory exists.
         with self.workspace.scoped_dir("matching") as mwd:
             with generic_utils.TqdmBouncingBar(desc="Matching", **generic_utils.get_tqdm_defaults()):
-                matching = self._pair_match(group, mwd, source_path)
+                try:
+                    matching = self._pair_match(group, mwd, source_path)
+                except RuntimeError as error:
+                    raise mapping_validation.matching_failure_error(
+                        str(error),
+                        lhs_id=file_ids[base_path],
+                        rhs_id=file_ids[source_path],
+                        context_label=group.context_label,
+                        logger=self.logger,
+                    ) from error
 
             if matching.mapping:
                 source_duration_ms = video_track_duration_ms(
