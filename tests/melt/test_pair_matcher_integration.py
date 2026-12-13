@@ -576,6 +576,42 @@ class PairMatcherIntegrationTest(MeltTestBase):
         )
         self.assertTrue(coverage["full_coverage"])
 
+    @parameterized.expand([("wide_base", False), ("pan_and_scan_base", True)])
+    def test_pair_matcher_ultra_wide_vs_pan_and_scan(self, _name, reverse):
+        """Same content: an ultra-wide master and a pan & scan transfer of it.
+
+        LHS is a spliced ~2.93:1 master (the geometry of a Cinerama
+        "smilebox" Blu-ray); RHS shows a full-height window of only ~47% of
+        its width, downscaled and lower quality, like a 4:3 TV transfer.
+        The window jumps between shots and pans during one of them.  Both
+        share one timeline, so every pair must be exact and the mapping
+        must cover both videos edge to edge.
+
+        Regression: frames were squashed to a square before hashing, so a
+        pan & scan window never resembled its ultra-wide original.  On a
+        real Blu-ray vs TV transfer of one film, scene matching found no
+        pairs at all ("No matching pairs found between the two files").
+        """
+        file1_path, file2_path = self.edge_fixtures["pan_and_scan"]
+        if reverse:
+            file1_path, file2_path = file2_path, file1_path
+
+        interruption = generic_utils.InterruptibleProcess()
+        pair_matcher = self._make_pair_matcher(interruption, file1_path, file2_path)
+        result = pair_matcher.create_segments_mapping()
+
+        self.assertEqual(result.relation, MappingRelation.GLOBAL_LINEAR)
+        self.assertEqual({rhs - lhs for lhs, rhs in result.mapping}, {0})
+
+        coverage = matching_analysis.coverage_summary(
+            result.mapping,
+            video_utils.get_video_duration(file1_path),
+            video_utils.get_video_duration(file2_path),
+            lhs_fps=pair_matcher.lhs.fps,
+            rhs_fps=pair_matcher.rhs.fps,
+        )
+        self.assertTrue(coverage["full_coverage"])
+
     def test_pair_matcher_different_intro_same_length(self):
         """Files have different high-entropy intros of similar length, then shared content."""
         file1_path, file2_path = self.edge_fixtures["diff_intro_same"]
