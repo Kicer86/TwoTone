@@ -297,9 +297,7 @@ class AudioPatcher:
         )
 
         expected_duration_ms = sum(part.duration_ms for part in ordered_parts)
-        actual_duration_ms = video_utils.get_video_duration(request.output_path, logger=self.logger)
-        if actual_duration_ms is None:
-            raise RuntimeError(f"Could not determine patched audio duration for {request.output_path}.")
+        actual_duration_ms = self.timeline.decoded_audio_duration_ms(request.output_path, 0)
         self._validate_audio_duration(
             actual_duration_ms,
             expected_duration_ms,

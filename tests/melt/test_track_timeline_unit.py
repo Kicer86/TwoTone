@@ -3,6 +3,7 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
+from common import run_ffmpeg
 from parameterized import parameterized
 
 from melt.helpers import MeltComponentFactories, _FAKE_PROCESS_OK
@@ -53,6 +54,27 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "ffprobe failed"):
             timeline.media_info("/media/input.mkv")
+
+    def test_decoded_audio_duration_excludes_aac_priming_and_padding(self):
+        timeline = self._make_track_timeline()
+        expected_duration_ms = 1315
+        source_path = os.path.join(timeline.workspace.root, "source.flac")
+        output_path = os.path.join(timeline.workspace.root, "output.mka")
+
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-t", str(expected_duration_ms / 1000), "-c:a", "flac", source_path,
+        ], expected_path=source_path)
+        run_ffmpeg([
+            "-y", "-i", source_path, "-c:a", "aac", output_path,
+        ], expected_path=output_path)
+
+        container_duration_ms = video_utils.get_video_duration(output_path)
+        self.assertNotEqual(container_duration_ms, expected_duration_ms)
+        self.assertEqual(
+            timeline.decoded_audio_duration_ms(output_path, 0),
+            expected_duration_ms,
+        )
 
     @parameterized.expand([
         ("absorbed", "0.500000", False),

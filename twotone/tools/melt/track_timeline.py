@@ -22,6 +22,8 @@ original timestamps and CodecDelay and does not enter this flow:
   deterministically (via an ADTS remux that strips the CodecDelay signalling),
   so every downstream step works in a priming-free FLAC domain and AAC is
   encoded exactly once.
+- ``decoded_audio_duration_ms`` measures the playable samples after decoder
+  skip/discard padding instead of trusting a padded container duration.
 - ``audio_mkvmerge_normalization_reason`` says when a raw mkvmerge remux would
   re-introduce the build dependency and why the FLAC-domain flow is required.
 
@@ -115,6 +117,51 @@ class TrackTimeline:
 
     def audio_stream_info(self, stream: AudioStreamRef) -> dict[str, Any] | None:
         return self.stream_info(stream.path, "audio", stream.ffprobe_stream_index)
+
+    def decoded_audio_duration_ms(self, path: str, ffprobe_stream_index: int) -> int:
+        """Return the duration of decoded audio content, excluding codec padding."""
+        stream = self.stream_info(path, "audio", ffprobe_stream_index)
+        if stream is None:
+            raise RuntimeError(
+                f"ffprobe audio stream #{ffprobe_stream_index} not found in {path}."
+            )
+        try:
+            sample_rate = int(stream["sample_rate"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError(
+                f"Could not determine audio sample rate for stream "
+                f"#{ffprobe_stream_index} in {path}."
+            ) from error
+        if sample_rate <= 0:
+            raise RuntimeError(
+                f"Invalid audio sample rate for stream #{ffprobe_stream_index} in {path}."
+            )
+
+        result = process_utils.start_process("ffprobe", [
+            "-v", "error",
+            "-select_streams", str(ffprobe_stream_index),
+            "-show_frames",
+            "-show_entries", "frame=nb_samples",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            path,
+        ], logger=self.logger)
+        process_utils.raise_on_error(result)
+        try:
+            decoded_samples = sum(
+                int(value)
+                for line in result.stdout.splitlines()
+                if (value := line.strip())
+            )
+        except ValueError as error:
+            raise RuntimeError(
+                f"Could not determine decoded audio duration for stream "
+                f"#{ffprobe_stream_index} in {path}."
+            ) from error
+        if decoded_samples <= 0:
+            raise RuntimeError(
+                f"Decoded audio stream #{ffprobe_stream_index} in {path} is empty."
+            )
+        return round(decoded_samples * 1000 / sample_rate)
 
     @staticmethod
     def stream_start_offset_ms(stream: dict[str, Any] | None) -> int:

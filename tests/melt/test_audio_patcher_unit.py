@@ -19,11 +19,26 @@ from twotone.tools.melt.audio_patcher import (
     segment_range,
 )
 from twotone.tools.melt.melt_common import AudioStreamRef
+from twotone.tools.melt.track_timeline import TrackTimeline
 from twotone.tools.utils import process_utils, video_utils
 
 
 class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
     """Unit tests for the AudioPatcher executor and its timeline value objects."""
+
+    def setUp(self):
+        super().setUp()
+        duration_probe = patch.object(
+            TrackTimeline,
+            "decoded_audio_duration_ms",
+            autospec=True,
+            side_effect=(
+                lambda _timeline, path, _stream_index:
+                video_utils.get_video_duration(path)
+            ),
+        )
+        duration_probe.start()
+        self.addCleanup(duration_probe.stop)
 
     @staticmethod
     def _execute_global_time_scale(

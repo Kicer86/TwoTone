@@ -811,6 +811,8 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
             with patch.object(process_utils, 'start_process', side_effect=fake_start_process), \
                  patch.object(process_utils, 'raise_on_error', lambda r: None), \
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
+                 patch.object(aligner.timeline, 'decoded_audio_duration_ms',
+                              side_effect=lambda path, _index: fake_get_duration(path)), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 returned_sync_offset = self._execute_global_time_scale(
                     aligner, wd, VideoStreamRef("/base.mkv", 0, 0, None),
@@ -888,6 +890,8 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
                               side_effect=lambda t, a, **kw: _FAKE_PROCESS_OK), \
                  patch.object(process_utils, 'raise_on_error', lambda r: None), \
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
+                 patch.object(aligner.timeline, 'decoded_audio_duration_ms',
+                              side_effect=lambda path, _index: fake_get_duration(path)), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 sync = self._execute_global_time_scale(
                     aligner, wd, VideoStreamRef("/base.mkv", 0, 0, None),
