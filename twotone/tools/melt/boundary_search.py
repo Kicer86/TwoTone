@@ -78,7 +78,7 @@ class BoundarySearch:
         phash = PhashCache()
         ratio = matching_analysis.calculate_ratio([first, last])
         if np.isnan(ratio):
-            ratio = self.lhs.fps / self.rhs.fps
+            ratio = self.rhs.fps / self.lhs.fps
         cutoff = frame_comparison.floored_phash_cutoff(cutoff)
 
         lhs_keys = sorted(lhs_frames)

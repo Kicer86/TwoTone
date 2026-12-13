@@ -473,6 +473,29 @@ class PairMatcherUnitTest(unittest.TestCase):
 
         normalize.assert_not_called()
 
+    def test_single_pair_boundary_search_uses_rhs_over_lhs_fps_ratio(self):
+        search = self._make_boundary_search(lhs_fps=25.0, rhs_fps=50.0)
+        lhs = self._make_frames([0, 500, 1000, 1500], "lhs")
+        rhs = self._make_frames([0, 500, 1000, 1500], "rhs")
+        ratios = []
+
+        def keep_boundary(context, _gap_seconds):
+            ratios.append(context.ratio)
+            return context.anchor, False
+
+        with patch.object(search, "_edge_content_matches", return_value=False), \
+             patch.object(search, "_find_boundary", side_effect=keep_boundary):
+            search.look_for_boundaries(
+                lhs,
+                rhs,
+                (1000, 500),
+                (1000, 500),
+                cutoff=20,
+                extrapolate=False,
+            )
+
+        self.assertEqual(ratios, [2.0, 2.0])
+
     # ---- _extrapolate_through_low_entropy ----
 
     def test_extrapolate_pure_low_entropy_lhs_extends(self):
