@@ -39,6 +39,8 @@ BLACK_FRAME_ENTROPY = 2.0
 # Extracted frames are downscaled to this width (keeping aspect ratio) before
 # normalization; every matching stage shares the same source resolution.
 EXTRACTION_SCALE = (960, -2)
+# Comparison-space images have this height and their display aspect ratio.
+NORMALIZED_HEIGHT = 256
 
 
 @dataclass
@@ -49,6 +51,9 @@ class MatchingSide:
     label: str
     fps: float
     duration_ms: int | None
+    # Width/height of the displayed picture (sample aspect ratio applied);
+    # ``None`` when the probe does not report the frame size.
+    display_aspect: float | None
     all_dir: str
     boundary_dir: str
     normalized_dir: str
@@ -67,12 +72,15 @@ class MatchingSide:
         fps: float,
         duration_ms: int | None,
         working_dir: str,
+        *,
+        display_aspect: float | None = None,
     ) -> "MatchingSide":
         return cls(
             path=path,
             label=label,
             fps=fps,
             duration_ms=duration_ms,
+            display_aspect=display_aspect,
             all_dir=os.path.join(working_dir, "all"),
             boundary_dir=os.path.join(working_dir, "boundary"),
             normalized_dir=os.path.join(working_dir, "norm"),
@@ -145,8 +153,13 @@ def assert_frames_extracted(frames: FramesInfo, context: str = "") -> None:
             )
 
 
-def normalize_image(src_path: str, dst_path: str) -> None:
-    """Bring one frame into the grayscale, border-cropped comparison space."""
+def normalize_image(src_path: str, dst_path: str, display_aspect: float | None) -> None:
+    """Bring one frame into the grayscale, border-cropped comparison space.
+
+    The image keeps the picture geometry it is displayed with
+    (*display_aspect*, or its stored shape when unknown), so frames of two
+    differently framed transfers can be compared window by window.
+    """
     image = cv.imread(src_path, cv.IMREAD_GRAYSCALE)
     if image is None:
         raise RuntimeError(f"Failed to read frame from {src_path}")
@@ -154,7 +167,9 @@ def normalize_image(src_path: str, dst_path: str) -> None:
     dx = int(width * 0.05)
     dy = int(height * 0.05)
     image = image[dy:height - dy, dx:width - dx]
-    image = cv.resize(image, (256, 256), interpolation=cv.INTER_AREA)
+    aspect = display_aspect if display_aspect is not None else image.shape[1] / image.shape[0]
+    size = (max(1, round(NORMALIZED_HEIGHT * aspect)), NORMALIZED_HEIGHT)
+    image = cv.resize(image, size, interpolation=cv.INTER_AREA)
     cv.imwrite(dst_path, image)
 
 
@@ -373,6 +388,8 @@ class FrameComparison:
         self,
         frames: FramesInfo,
         output_dir: str,
+        *,
+        display_aspect: float | None,
         desc: str = "Normalizing frames",
         prefix: str = "",
     ) -> FramesInfo:
@@ -387,7 +404,7 @@ class FrameComparison:
                 output_dir,
                 prefix + filename + "." + extension,
             )
-            normalize_image(source_path, target_path)
+            normalize_image(source_path, target_path, display_aspect)
             return timestamp, with_path(info, target_path)
 
         with ThreadPoolExecutor() as executor:
@@ -531,7 +548,7 @@ class FrameComparison:
                     side.source.boundary_comparison_dir,
                     f"n_{timestamp}.png",
                 )
-                normalize_image(raw_path, normalized_path)
+                normalize_image(raw_path, normalized_path, side.source.display_aspect)
 
             if normalized_path is not None:
                 if side.crop_fn is None:

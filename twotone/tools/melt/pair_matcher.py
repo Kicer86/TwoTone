@@ -91,6 +91,23 @@ class SegmentsMappingResult(NamedTuple):
         return FrameSpan.of(self.rhs_all_frames)
 
 
+def _display_aspect(video_data: dict, streams: list[dict]) -> float | None:
+    """Return the displayed picture's width/height, sample aspect applied."""
+    width = video_data.get("width")
+    height = video_data.get("height")
+    if not width or not height:
+        return None
+    stream = next(
+        (stream for stream in streams if stream.get("index") == video_data.get("tid")),
+        {},
+    )
+    sample_aspect = 1.0
+    numerator, _, denominator = str(stream.get("sample_aspect_ratio", "")).partition(":")
+    if numerator.isdigit() and denominator.isdigit() and int(numerator) and int(denominator):
+        sample_aspect = int(numerator) / int(denominator)
+    return int(width) * sample_aspect / int(height)
+
+
 class PairMatcher:
 
     # Global-linear detection thresholds, shared with the relation-diagnostics
@@ -122,26 +139,10 @@ class PairMatcher:
         self.cache = cache
         self.media_analysis = media_analysis_session
         self.phash = PhashCache()
-        lhs_video_data, rhs_video_data = (
-            self._primary_video_data(path)
-            for path in (lhs_path, rhs_path)
-        )
         lhs_wd = os.path.join(self.wd, "lhs")
         rhs_wd = os.path.join(self.wd, "rhs")
-        self.lhs = MatchingSide.create(
-            lhs_path,
-            lhs_label,
-            generic_utils.fps_str_to_float(lhs_video_data["fps"]),
-            lhs_video_data.get("length"),
-            lhs_wd,
-        )
-        self.rhs = MatchingSide.create(
-            rhs_path,
-            rhs_label,
-            generic_utils.fps_str_to_float(rhs_video_data["fps"]),
-            rhs_video_data.get("length"),
-            rhs_wd,
-        )
+        self.lhs = self._matching_side(lhs_path, lhs_label, lhs_wd)
+        self.rhs = self._matching_side(rhs_path, rhs_label, rhs_wd)
         self.debug_wd = os.path.join(self.wd, "debug")
 
         for directory in (
@@ -166,11 +167,19 @@ class PairMatcher:
             self.frame_comparison,
         )
 
-    def _primary_video_data(self, path: str) -> dict:
+    def _matching_side(self, path: str, label: str, working_dir: str) -> MatchingSide:
         probe = self.media_analysis.probe(path)
         if probe.error is not None:
             raise RuntimeError(probe.error)
-        return probe.normalized_data["video"][0]
+        video_data = probe.normalized_data["video"][0]
+        return MatchingSide.create(
+            path,
+            label,
+            generic_utils.fps_str_to_float(video_data["fps"]),
+            video_data.get("length"),
+            working_dir,
+            display_aspect=_display_aspect(video_data, probe.data.get("streams", [])),
+        )
 
     def _analysis_result_for(
         self,
@@ -258,6 +267,7 @@ class PairMatcher:
         return self.frame_comparison.normalize_frames(
             sample_frames,
             normalized_wd,
+            display_aspect=side.display_aspect,
             desc=f"Normalizing identity samples: {side.label}",
         )
 
@@ -303,12 +313,12 @@ class PairMatcher:
         lhs_frames = self._normalize_scan_samples(
             lhs_samples,
             os.path.join(identity_wd, "lhs"),
-            self.lhs.label,
+            self.lhs,
         )
         rhs_frames = self._normalize_scan_samples(
             rhs_samples,
             os.path.join(identity_wd, "rhs"),
-            self.rhs.label,
+            self.rhs,
         )
 
         return self._identity_samples_match([
@@ -324,7 +334,7 @@ class PairMatcher:
         self,
         samples: tuple[media_analysis.VideoSample, ...],
         output_dir: str,
-        label: str,
+        side: MatchingSide,
     ) -> FramesInfo:
         os.makedirs(output_dir, exist_ok=True)
         frames: FramesInfo = {
@@ -337,7 +347,8 @@ class PairMatcher:
         return self.frame_comparison.normalize_frames(
             frames,
             output_dir,
-            desc=f"Normalizing identity samples: {label}",
+            display_aspect=side.display_aspect,
+            desc=f"Normalizing identity samples: {side.label}",
         )
 
     def _identity_samples_match(
@@ -638,6 +649,7 @@ class PairMatcher:
                 side.normalized_frames.update(self.frame_comparison.normalize_frames(
                     missing,
                     side.normalized_dir,
+                    display_aspect=side.display_aspect,
                     desc=f"Normalizing scene samples: {side.label}",
                 ))
 
@@ -1693,6 +1705,7 @@ class PairMatcher:
             if new_frames:
                 side.normalized_frames.update(self.frame_comparison.normalize_frames(
                     new_frames, side.normalized_dir, prefix="b_",
+                    display_aspect=side.display_aspect,
                     desc=f"Normalizing boundary samples: {side.label}",
                 ))
 

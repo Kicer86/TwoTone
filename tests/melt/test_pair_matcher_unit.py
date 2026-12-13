@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import cast
 from unittest.mock import Mock, patch
 
+import cv2 as cv
 import numpy as np
 
 from twotone.tools.melt import debug_routines, frame_comparison, mapping_validation, matching_analysis
@@ -129,6 +130,49 @@ class PairMatcherUnitTest(unittest.TestCase):
             [call.args[0] for call in pm.media_analysis.probe.call_args_list],
             [pm.lhs.path, pm.rhs.path],
         )
+
+    def test_constructor_reads_display_aspect_with_sample_aspect_ratio(self):
+        """An anamorphic 720x576 stream is displayed 16:9, a square-pixel one as stored."""
+        probes = {
+            "/fake/lhs.mp4": ({"streams": [{"index": 0, "sample_aspect_ratio": "64:45"}]},
+                              {"fps": "25", "width": 720, "height": 576, "tid": 0}),
+            "/fake/rhs.mp4": ({"streams": [{"index": 0, "sample_aspect_ratio": "1:1"}]},
+                              {"fps": "25", "width": 1920, "height": 656, "tid": 0}),
+        }
+        wd = files_utils.Workspace.temporary()
+        self.addCleanup(wd.close)
+        session = Mock(spec=media_analysis.MediaAnalysisSession)
+        session.probe.side_effect = lambda path: media_analysis.MediaProbeResult(
+            path, probes[path][0], None, {"video": [probes[path][1]]},
+        )
+
+        pm = PairMatcher(
+            interruption=generic_utils.InterruptibleProcess(),
+            wd=wd.root,
+            lhs_path="/fake/lhs.mp4",
+            rhs_path="/fake/rhs.mp4",
+            logger=logging.getLogger("test.PairMatcher"),
+            media_analysis_session=session,
+        )
+
+        self.assertAlmostEqual(pm.lhs.display_aspect, 16 / 9)
+        self.assertAlmostEqual(pm.rhs.display_aspect, 1920 / 656)
+
+    def test_normalize_image_keeps_display_aspect(self):
+        """Comparison images keep the displayed picture geometry instead of a square."""
+        workspace = files_utils.Workspace.temporary()
+        self.addCleanup(workspace.close)
+        source = os.path.join(workspace.root, "frame.png")
+        cv.imwrite(source, np.full((100, 200), 128, dtype=np.uint8))
+
+        for display_aspect, expected_width in ((4.0, 1024), (None, 512)):
+            with self.subTest(display_aspect=display_aspect):
+                target = os.path.join(workspace.root, f"normalized_{display_aspect}.png")
+                frame_comparison.normalize_image(source, target, display_aspect)
+                self.assertEqual(
+                    cv.imread(target, cv.IMREAD_GRAYSCALE).shape,
+                    (frame_comparison.NORMALIZED_HEIGHT, expected_width),
+                )
 
     def test_reject_outliers_is_deterministic(self):
         """Two equally supported timelines must not be picked at random.
@@ -1190,7 +1234,7 @@ class PairMatcherUnitTest(unittest.TestCase):
             for ts, info in probed_metadata.items():
                 info["path"] = f"{target_dir}/{ts}.png"
 
-        def fake_normalize(frames_info, wd, desc="Normalizing frames", prefix=""):
+        def fake_normalize(frames_info, wd, *, display_aspect, desc="Normalizing frames", prefix=""):
             return {
                 ts: {"path": f"{wd}/{prefix}{ts}.png", "frame_id": info["frame_id"]}
                 for ts, info in frames_info.items()
