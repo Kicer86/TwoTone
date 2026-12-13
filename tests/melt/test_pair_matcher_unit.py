@@ -1830,7 +1830,8 @@ class PairMatcherUnitTest(unittest.TestCase):
                     return lhs_ts == rhs_ts
 
                 with self._patch_verify_ctx(), \
-                     patch.object(frame_comparison.FrameComparison, 'boundary_content_matches', side_effect=matches) as verify:
+                     patch.object(frame_comparison.FrameComparison, 'boundary_content_matches', side_effect=matches) as verify, \
+                     patch.object(BoundarySearch, '_is_rich_boundary_match', return_value=False):
                     result = pm.boundary_search.extrapolate_and_verify_global_linear(
                         [(2000, 2000), (6000, 6000)]
                     )
@@ -1855,7 +1856,8 @@ class PairMatcherUnitTest(unittest.TestCase):
             return lhs_ts == rhs_ts and (lhs_ts == 0 or lhs_ts >= 1000)
 
         with self._patch_verify_ctx(), \
-             patch.object(frame_comparison.FrameComparison, 'boundary_content_matches', side_effect=content_matches):
+             patch.object(frame_comparison.FrameComparison, 'boundary_content_matches', side_effect=content_matches), \
+             patch.object(BoundarySearch, '_is_rich_boundary_match', return_value=False):
             result = pm.boundary_search.extrapolate_and_verify_global_linear(
                 matching_pairs
             )
@@ -1875,6 +1877,52 @@ class PairMatcherUnitTest(unittest.TestCase):
         # No extension — divergent intro/outro is not crossed.
         self.assertEqual(result[0], (3000, 3000))
         self.assertEqual(result[-1], (6000, 6000))
+
+    def test_verified_extrapolation_recovers_after_temporary_degradation(self):
+        """A bounded blurry region must not hide matching rich content before it."""
+        pm = self._make_pm_with_frames(
+            list(range(0, 10040, 40)),
+            list(range(0, 10040, 40)),
+        )
+
+        def matches(_context, lhs_timestamp, rhs_timestamp):
+            return lhs_timestamp == rhs_timestamp and not 2000 <= lhs_timestamp < 6000
+
+        with self._patch_verify_ctx(), \
+             patch.object(
+                 frame_comparison.FrameComparison,
+                 'boundary_content_matches',
+                 side_effect=matches,
+             ), \
+             patch.object(BoundarySearch, '_is_rich_boundary_match', return_value=True):
+            result = pm.boundary_search.extrapolate_and_verify_global_linear(
+                [(6000, 6000), (8000, 8000)]
+            )
+
+        self.assertEqual(result[0], (0, 0))
+
+    def test_verified_extrapolation_does_not_recover_through_black_edge(self):
+        """Several shared black samples cannot bridge a divergent intro."""
+        pm = self._make_pm_with_frames(
+            list(range(0, 10040, 40)),
+            list(range(0, 10040, 40)),
+        )
+
+        def matches(_context, lhs_timestamp, rhs_timestamp):
+            return lhs_timestamp == rhs_timestamp and lhs_timestamp < 2000
+
+        with self._patch_verify_ctx(), \
+             patch.object(
+                 frame_comparison.FrameComparison,
+                 'boundary_content_matches',
+                 side_effect=matches,
+             ), \
+             patch.object(BoundarySearch, '_is_rich_boundary_match', return_value=False):
+            result = pm.boundary_search.extrapolate_and_verify_global_linear(
+                [(6000, 6000), (8000, 8000)]
+            )
+
+        self.assertEqual(result[0], (6000, 6000))
 
     def test_verified_extrapolation_snaps_equal_length_lead_in_to_edge(self):
         """A small fit residual at the lhs edge snaps the rhs onto its edge → (0,0)."""

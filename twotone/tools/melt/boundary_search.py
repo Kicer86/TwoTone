@@ -16,9 +16,15 @@ from .melt_common import FramesInfo
 from .phash_cache import PhashCache
 
 
-# One isolated miss may be pHash noise; two consecutive misses establish a
-# divergent intro/outro.  A boundary still lands only on a verified sample.
+# One isolated miss may be pHash noise.  More misses require sustained rich
+# content before the walk may resume.  A boundary still lands only on a
+# verified sample.
 MAX_BOUNDARY_GAP_MISSES = 1
+# A short degraded region may hide otherwise shared content.  Resume only
+# after several consecutive rich matches, and never bridge an unverified gap
+# longer than the generic boundary walk permits.
+MAX_BOUNDARY_RECOVERY_GAP_SECONDS = 15.0
+MIN_BOUNDARY_RECOVERY_MATCHES = 3
 # Fitted predictions can land a frame or two away across ffmpeg builds.
 BOUNDARY_PREDICTION_JITTER_FRAMES = 2
 
@@ -630,24 +636,55 @@ class BoundarySearch:
         )
 
         best: tuple[int, int] | None = None
-        consecutive_misses = 0
-        for lhs_time, rhs_time in samples:
+        gap_samples = 0
+        recovery_matches = 0
+        max_gap_samples = max(
+            MIN_BOUNDARY_RECOVERY_MATCHES,
+            round(MAX_BOUNDARY_RECOVERY_GAP_SECONDS * 1000 / step_ms),
+        )
+        for sample_index, (lhs_time, rhs_time) in enumerate(samples):
             lhs_sample = lhs_samples.get(lhs_time)
             rhs_sample = rhs_samples.get(rhs_time)
             if lhs_sample is None or rhs_sample is None:
                 break
-            if self._shared_content_at_prediction(
+            if (
+                gap_samples > MAX_BOUNDARY_GAP_MISSES
+                and sample_index == len(samples) - 1
+            ):
+                # An isolated matching edge (commonly a black frame) cannot
+                # prove that the divergent gap before it is shared content.
+                break
+            matched_pair = self._shared_content_at_prediction(
                 verify_context,
                 rhs_time,
                 lhs_sample[1],
                 rhs_samples,
-            ):
+            )
+            if matched_pair is not None and gap_samples <= MAX_BOUNDARY_GAP_MISSES:
                 best = lhs_sample[0], rhs_sample[0]
-                consecutive_misses = 0
+                gap_samples = 0
+                recovery_matches = 0
+            elif matched_pair is not None and self._is_rich_boundary_match(
+                verify_context,
+                *matched_pair,
+            ):
+                gap_samples += 1
+                recovery_matches += 1
+                if recovery_matches >= MIN_BOUNDARY_RECOVERY_MATCHES:
+                    self.logger.debug(
+                        "Boundary verification recovered after a temporary "
+                        "degradation at %dms vs %dms",
+                        lhs_sample[0],
+                        rhs_sample[0],
+                    )
+                    best = lhs_sample[0], rhs_sample[0]
+                    gap_samples = 0
+                    recovery_matches = 0
             else:
-                consecutive_misses += 1
-                if consecutive_misses > MAX_BOUNDARY_GAP_MISSES:
-                    break
+                gap_samples += 1
+                recovery_matches = 0
+            if gap_samples >= max_gap_samples:
+                break
         return best
 
     def _shared_content_at_prediction(
@@ -656,7 +693,7 @@ class BoundarySearch:
         rhs_time: float,
         lhs_timestamp: int,
         rhs_samples: dict[float, tuple[int, int]],
-    ) -> bool:
+    ) -> tuple[int, int] | None:
         jitter = BOUNDARY_PREDICTION_JITTER_FRAMES
         rhs_frame_ms = 1000 / self.rhs.fps
         for delta in sorted(range(-jitter, jitter + 1), key=abs):
@@ -666,8 +703,37 @@ class BoundarySearch:
                 lhs_timestamp,
                 candidate[1],
             ):
-                return True
-        return False
+                return lhs_timestamp, candidate[1]
+        return None
+
+    def _is_rich_boundary_match(
+        self,
+        verify_context: BoundaryVerifyContext,
+        lhs_timestamp: int,
+        rhs_timestamp: int,
+    ) -> bool:
+        """Whether a verified pair has enough detail to prove recovery.
+
+        Shared black frames may occur again at the edge of genuinely different
+        intros/outros, so they can verify an uninterrupted walk but cannot
+        reconnect one after a run of mismatches.
+        """
+        lhs_path = self.comparison.comparison_image(
+            verify_context.lhs,
+            lhs_timestamp,
+        )
+        rhs_path = self.comparison.comparison_image(
+            verify_context.rhs,
+            rhs_timestamp,
+        )
+        if lhs_path is None or rhs_path is None:
+            return False
+        return (
+            image_utils.image_entropy(lhs_path)
+            > frame_comparison.RICH_FRAME_ENTROPY
+            and image_utils.image_entropy(rhs_path)
+            > frame_comparison.RICH_FRAME_ENTROPY
+        )
 
     def _matched_predicted_pair(
         self,
