@@ -81,7 +81,7 @@ class BoundarySearch:
 
         self.logger.debug("Improving boundaries")
         self.logger.debug("Current first: %s and last: %s", first, last)
-        phash = PhashCache()
+        phash = self.comparison.phash
         ratio = matching_analysis.calculate_ratio([first, last])
         if np.isnan(ratio):
             ratio = self.rhs.fps / self.lhs.fps
@@ -374,60 +374,41 @@ class BoundarySearch:
     ) -> list[tuple[int, int]]:
         """Walk a GENERIC mapping's boundaries outward with content search.
 
-        First iterates on frames cropped to the shared region until the
-        boundaries converge, then runs one extrapolating search on the
-        uncropped normalized frames.
+        First repeats the search until the boundaries converge, then runs one
+        extrapolating search through low-entropy zones.
         """
-        matching_pairs = self._refine_cropped_boundaries(matching_pairs, debug)
-        self.logger.debug("Final boundary search (uncropped frames, with extrapolation)")
-        return self._refine_uncropped_boundaries(matching_pairs, debug)
+        matching_pairs = self._refine_converged_boundaries(matching_pairs, debug)
+        self.logger.debug("Final boundary search (with extrapolation)")
+        return self._refine_extrapolated_boundaries(matching_pairs, debug)
 
-    def _refine_cropped_boundaries(
+    def _refine_converged_boundaries(
         self,
         matching_pairs: list[tuple[int, int]],
         debug: DebugRoutines,
     ) -> list[tuple[int, int]]:
-        """Iteratively refine boundary pairs using cropped-frame matching.
+        """Search for boundary pairs until the outermost pairs stop moving.
 
-        Crops both frame sets based on the current matching, searches for
-        boundaries on the cropped frames, and repeats until convergence.
+        Every new boundary pair recalibrates the cutoff for the next search.
         """
+        lhs_frames = self.lhs.normalized_frames
+        rhs_frames = self.rhs.normalized_frames
+        phash = self.comparison.phash
         prev_first, prev_last = None, None
         iteration = 0
 
         while True:
             iteration += 1
-            self.logger.debug("Boundary refinement iteration %d (cropped frames)", iteration)
+            self.logger.debug("Boundary refinement iteration %d", iteration)
             self.comparison.interruption.check_for_stop()
 
-            lhs_normalized_cropped_frames, rhs_normalized_cropped_frames = self.comparison.crop_both(
-                matching_pairs,
-            )
-
-            first_lhs, first_rhs = matching_pairs[0]
-            last_lhs, last_rhs = matching_pairs[-1]
-            self.logger.debug(
-                "First pair: %s %s",
-                lhs_normalized_cropped_frames[first_lhs]["path"],
-                rhs_normalized_cropped_frames[first_rhs]["path"],
-            )
-            self.logger.debug(
-                "Last pair:  %s %s",
-                lhs_normalized_cropped_frames[last_lhs]["path"],
-                rhs_normalized_cropped_frames[last_rhs]["path"],
-            )
-
-            phash4normalized = PhashCache()
             debug_routines.log_pairs_summary(
-                self.logger, phash4normalized, lhs_normalized_cropped_frames,
-                rhs_normalized_cropped_frames, "Cropped and aligned:       ",
-                matching_pairs,
+                self.logger, phash, lhs_frames, rhs_frames,
+                "Boundary pairs:            ", matching_pairs,
             )
-
-            cutoff = frame_comparison.calculate_cutoff(phash4normalized, matching_pairs, lhs_normalized_cropped_frames, rhs_normalized_cropped_frames)
+            cutoff = frame_comparison.calculate_cutoff(phash, matching_pairs, lhs_frames, rhs_frames)
 
             first, last = self.look_for_boundaries(
-                lhs_normalized_cropped_frames, rhs_normalized_cropped_frames,
+                lhs_frames, rhs_frames,
                 matching_pairs[0], matching_pairs[-1], cutoff, extrapolate=False,
             )
 
@@ -451,35 +432,35 @@ class BoundarySearch:
                 lhs_label=self.lhs.label, rhs_label=self.rhs.label,
             ))
             self.logger.debug(debug_routines.summarize_pairs(
-                phash4normalized, matching_pairs,
+                phash, matching_pairs,
                 self.lhs.all_frames, self.rhs.all_frames, verbose=True,
             ))
 
         return matching_pairs
 
-    def _refine_uncropped_boundaries(
+    def _refine_extrapolated_boundaries(
         self,
         matching_pairs: list[tuple[int, int]],
         debug: DebugRoutines,
     ) -> list[tuple[int, int]]:
-        """Run a final boundary search on uncropped normalized frames."""
+        """Run a final boundary search that may extrapolate through dark zones."""
         lhs_normalized_frames = self.lhs.normalized_frames
         rhs_normalized_frames = self.rhs.normalized_frames
-        phash_uncropped = PhashCache()
-        uncropped_cutoff = frame_comparison.calculate_cutoff(phash_uncropped, matching_pairs, lhs_normalized_frames, rhs_normalized_frames)
+        phash = self.comparison.phash
+        cutoff = frame_comparison.calculate_cutoff(phash, matching_pairs, lhs_normalized_frames, rhs_normalized_frames)
         final_first, final_last = self.look_for_boundaries(
             lhs_normalized_frames, rhs_normalized_frames,
             matching_pairs[0], matching_pairs[-1],
-            uncropped_cutoff,
+            cutoff,
         )
         if final_first != matching_pairs[0]:
             matching_pairs = [final_first, *matching_pairs]
-            self.logger.debug("Uncropped search extended first boundary to %s", final_first)
+            self.logger.debug("Extrapolating search extended first boundary to %s", final_first)
         if final_last != matching_pairs[-1]:
             matching_pairs = [*matching_pairs, final_last]
-            self.logger.debug("Uncropped search extended last boundary to %s", final_last)
+            self.logger.debug("Extrapolating search extended last boundary to %s", final_last)
 
-        debug.dump_matches(matching_pairs, "after uncropped boundary search")
+        debug.dump_matches(matching_pairs, "after extrapolating boundary search")
         self.logger.debug("Final status:\n")
         if self.logger.isEnabledFor(logging.DEBUG):
             self.logger.debug(debug_routines.summarize_segments(
@@ -487,7 +468,7 @@ class BoundarySearch:
                 lhs_label=self.lhs.label, rhs_label=self.rhs.label,
             ))
             self.logger.debug(debug_routines.summarize_pairs(
-                phash_uncropped, matching_pairs,
+                phash, matching_pairs,
                 self.lhs.all_frames, self.rhs.all_frames, verbose=True,
             ))
 

@@ -138,7 +138,6 @@ class PairMatcher:
         self.logger = logger
         self.cache = cache
         self.media_analysis = media_analysis_session
-        self.phash = PhashCache()
         lhs_wd = os.path.join(self.wd, "lhs")
         rhs_wd = os.path.join(self.wd, "rhs")
         self.lhs = self._matching_side(lhs_path, lhs_label, lhs_wd)
@@ -160,6 +159,7 @@ class PairMatcher:
             self.lhs,
             self.rhs,
         )
+        self.phash = self.frame_comparison.phash
         self.boundary_search = BoundarySearch(
             self.logger,
             self.lhs,
@@ -1033,7 +1033,7 @@ class PairMatcher:
         Unavailable or low-entropy images supply no evidence for that comparison;
         a rich replacement mismatch vetoes removal. Repeated/static content that
         also supports the original remains ambiguous. Comparisons reuse the
-        normalized, shared-crop space and calibrated cutoff, extracting only
+        normalized comparison space and calibrated cutoff, extracting only
         the next small batch until there is enough evidence or the bound is hit.
         """
         if not self.lhs.all_frames or not self.rhs.all_frames:
@@ -1057,7 +1057,7 @@ class PairMatcher:
             minimum_cutoff=frame_comparison.MIN_PHASH_CUTOFF,
         )
         # These samples interpolate between neighbours. The boundary-gap
-        # allowance for extrapolated crops/predictions can accept distinct
+        # allowance for extrapolated predictions can accept distinct
         # pictures here, hiding the evidence against a false anchor. Use the
         # local calibration (with the ordinary comparison floor) for both
         # replacement support and contradiction, retaining mismatch vetoes.

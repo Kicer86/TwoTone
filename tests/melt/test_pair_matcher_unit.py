@@ -1709,7 +1709,7 @@ class PairMatcherUnitTest(unittest.TestCase):
         def side(images):
             return VerifySide(
                 MatchingSide.create("/fake", "#1", 25.0, None, "/fake_wd"),
-                crop_fn=None, comparison_cache=dict(images),
+                comparison_cache=dict(images),
             )
 
         return BoundaryVerifyContext(
@@ -2148,7 +2148,7 @@ class PairMatcherUnitTest(unittest.TestCase):
     def test_boundary_comparison_propagates_extraction_failure(self):
         pm = self._make_pair_matcher()
         pm.lhs.all_frames = {501: {"path": None, "frame_id": 12}}
-        side = VerifySide(pm.lhs, crop_fn=None)
+        side = VerifySide(pm.lhs)
         with patch.object(video_utils, "extract_frames_at_ranges",
                           side_effect=RuntimeError("missing frame at 501ms")) as extract:
             with self.assertRaisesRegex(RuntimeError, "missing frame at 501ms"):
@@ -2159,15 +2159,14 @@ class PairMatcherUnitTest(unittest.TestCase):
     # ---- _look_for_boundaries: look_ahead robustness ----
 
     @staticmethod
-    def _mock_phash_always_match():
-        """Return a context manager that replaces PhashCache with an always-matching stub."""
+    def _mock_phash_always_match(pm: PairMatcher):
+        """Return a context manager that replaces the run's phash cache with an always-matching stub."""
         class FakeHash:
             def __sub__(self, other): return 0
             def __abs__(self): return 0
         class FakePhashCache:
-            def __init__(self, hash_size=16): pass
             def get(self, path): return FakeHash()
-        return patch('twotone.tools.melt.boundary_search.PhashCache', FakePhashCache)
+        return patch.object(pm.frame_comparison, 'phash', FakePhashCache())
 
     def test_boundary_search_survives_transient_dark_frame(self):
         """A single dark frame at a scene cut should not stop boundary search."""
@@ -2190,7 +2189,7 @@ class PairMatcherUnitTest(unittest.TestCase):
         with (
             patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich),
             patch.object(pm.boundary_search, '_edge_content_matches', return_value=True),
-            self._mock_phash_always_match(),
+            self._mock_phash_always_match(pm),
         ):
             result_first, _ = pm.boundary_search.look_for_boundaries(
                 lhs, rhs, first, last, cutoff=16, extrapolate=False,
@@ -2220,7 +2219,7 @@ class PairMatcherUnitTest(unittest.TestCase):
         with (
             patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich),
             patch.object(pm.boundary_search, '_edge_content_matches', return_value=True),
-            self._mock_phash_always_match(),
+            self._mock_phash_always_match(pm),
         ):
             result_first, _ = pm.boundary_search.look_for_boundaries(
                 lhs, rhs, first, last, cutoff=16, extrapolate=False,
@@ -2250,7 +2249,7 @@ class PairMatcherUnitTest(unittest.TestCase):
         with (
             patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich),
             patch.object(pm.boundary_search, '_edge_content_matches', return_value=True),
-            self._mock_phash_always_match(),
+            self._mock_phash_always_match(pm),
         ):
             result_first, _ = pm.boundary_search.look_for_boundaries(
                 lhs, rhs, first, last, cutoff=16, extrapolate=False,
@@ -2287,7 +2286,7 @@ class PairMatcherUnitTest(unittest.TestCase):
         with (
             patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich),
             patch.object(pm.boundary_search, '_edge_content_matches', return_value=True),
-            self._mock_phash_always_match(),
+            self._mock_phash_always_match(pm),
         ):
             result_first, _ = pm.boundary_search.look_for_boundaries(
                 lhs, rhs, first, last, cutoff=16, extrapolate=False,
@@ -2321,7 +2320,6 @@ class PairMatcherUnitTest(unittest.TestCase):
 
         class SelectivePhashCache:
             """Phash that matches for ts > 10000 but fails for ts <= 8000."""
-            def __init__(self, hash_size=16): pass
             def get(self, path):
                 ts = int(path.split("/")[-1].replace(".png", ""))
                 return type('Hash', (), {
@@ -2338,7 +2336,7 @@ class PairMatcherUnitTest(unittest.TestCase):
         with (
             patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich),
             patch.object(pm.boundary_search, '_edge_content_matches', return_value=True),
-            patch('twotone.tools.melt.boundary_search.PhashCache', SelectivePhashCache),
+            patch.object(pm.frame_comparison, 'phash', SelectivePhashCache()),
         ):
             result_first, _ = pm.boundary_search.look_for_boundaries(
                 lhs, rhs, first, last, cutoff=16, extrapolate=False,
