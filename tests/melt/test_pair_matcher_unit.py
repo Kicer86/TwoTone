@@ -130,6 +130,21 @@ class PairMatcherUnitTest(unittest.TestCase):
             [pm.lhs.path, pm.rhs.path],
         )
 
+    def test_reject_outliers_is_deterministic(self):
+        """Two equally supported timelines must not be picked at random.
+
+        Repeated runs on one file pair have to keep the same scene anchors.
+        """
+        pm = self._make_pair_matcher()
+        pairs = (
+            [(index * 1000, index * 1000) for index in range(10)]
+            + [(index * 1000 + 500, index * 1000 + 60500) for index in range(10)]
+        )
+
+        outcomes = {tuple(pm._reject_outliers(list(pairs))) for _ in range(30)}
+
+        self.assertEqual(len(outcomes), 1)
+
     @staticmethod
     def _make_frames(timestamps: list[int], prefix: str = "fake") -> dict[int, dict]:
         """Build a synthetic FramesInfo dict with dummy paths."""
