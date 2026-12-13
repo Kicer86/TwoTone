@@ -33,6 +33,7 @@ on.  Input files are read from the run's shared media probe, the same data
 analysis planned with; files generated during the run are probed directly.
 """
 
+import json
 import logging
 import os
 from typing import Any
@@ -119,7 +120,14 @@ class TrackTimeline:
         return self.stream_info(stream.path, "audio", stream.ffprobe_stream_index)
 
     def decoded_audio_duration_ms(self, path: str, ffprobe_stream_index: int) -> int:
-        """Return the duration of decoded audio content, excluding codec padding."""
+        """Return playable audio duration, excluding codec priming and padding.
+
+        Matroska's container duration includes AAC priming, while ffmpeg builds
+        disagree whether ``-show_frames`` exposes or consumes the skip/discard
+        padding.  Packet timestamps are the stable contract: the priming packet
+        starts before zero, and the final packet duration ends where playable
+        content ends after discard padding.
+        """
         stream = self.stream_info(path, "audio", ffprobe_stream_index)
         if stream is None:
             raise RuntimeError(
@@ -140,28 +148,29 @@ class TrackTimeline:
         result = process_utils.start_process("ffprobe", [
             "-v", "error",
             "-select_streams", str(ffprobe_stream_index),
-            "-show_frames",
-            "-show_entries", "frame=nb_samples",
-            "-of", "default=noprint_wrappers=1:nokey=1",
+            "-show_packets",
+            "-show_entries", "packet=pts_time,duration_time",
+            "-of", "json",
             path,
         ], logger=self.logger)
         process_utils.raise_on_error(result)
         try:
-            decoded_samples = sum(
-                int(value)
-                for line in result.stdout.splitlines()
-                if (value := line.strip())
+            packets = json.loads(result.stdout).get("packets", [])
+            playable_end_s = max(
+                float(packet["pts_time"]) + float(packet["duration_time"])
+                for packet in packets
+                if "pts_time" in packet and "duration_time" in packet
             )
-        except ValueError as error:
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise RuntimeError(
                 f"Could not determine decoded audio duration for stream "
                 f"#{ffprobe_stream_index} in {path}."
             ) from error
-        if decoded_samples <= 0:
+        if playable_end_s <= 0:
             raise RuntimeError(
                 f"Decoded audio stream #{ffprobe_stream_index} in {path} is empty."
             )
-        return round(decoded_samples * 1000 / sample_rate)
+        return round(playable_end_s * 1000)
 
     @staticmethod
     def stream_start_offset_ms(stream: dict[str, Any] | None) -> int:
