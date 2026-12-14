@@ -128,7 +128,10 @@ class TrackTimeline:
         disagree whether ``-show_frames`` exposes or consumes the skip/discard
         padding.  Older Matroska muxers also round packet timestamps, so AAC is
         measured in exact access-unit samples minus its signalled leading skip
-        and trailing discard.  Other codecs use their packet timeline.
+        and trailing discard.  If the muxer omits trailing discard entirely,
+        the result can overstate the playable duration by less than one AAC
+        access unit; callers account for that unavoidable codec budget.
+        Other codecs use their packet timeline.
         """
         stream = self.stream_info(path, "audio", ffprobe_stream_index)
         if stream is None:

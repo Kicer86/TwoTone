@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import unittest
 from unittest.mock import Mock, patch
@@ -72,9 +73,11 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
 
         container_duration_ms = video_utils.get_video_duration(output_path)
         self.assertNotEqual(container_duration_ms, expected_duration_ms)
-        self.assertEqual(
-            timeline.decoded_audio_duration_ms(output_path, 0),
-            expected_duration_ms,
+        measured_duration_ms = timeline.decoded_audio_duration_ms(output_path, 0)
+        self.assertGreaterEqual(measured_duration_ms, expected_duration_ms)
+        self.assertLessEqual(
+            measured_duration_ms - expected_duration_ms,
+            math.ceil(1024 * 1000 / 48000),
         )
 
     def test_decoded_audio_duration_uses_samples_not_rounded_packet_times(self):
