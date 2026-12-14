@@ -73,7 +73,7 @@ class AudioStrategyPlanTest(unittest.TestCase):
         self.assertEqual(plan.unscaled_shift_ms, 0)
 
 class AudioStrategyDecisionTest(MeltComponentFactories, unittest.TestCase):
-    """Strategy selection, tempo-line collapse and unscaled placement shift."""
+    """Strategy selection and unscaled placement shift."""
 
     def test_unscaled_timeline_shift_accepts_whole_frame_offsets(self):
         # 5 dropped leading frames at 24 fps: deltas sit on the whole-frame grid.

@@ -1267,7 +1267,7 @@ class PairMatcherUnitTest(unittest.TestCase):
                 if refine:
                     # Refinement can also expose smooth timing variation that
                     # invalidates the fit. The independent PTS step must still
-                    # block generic boundary search and audio execution.
+                    # be reported and block audio execution.
                     initial_pairs[9] = (900000, 899400)
                     pairs = sorted({
                         *initial_pairs,
