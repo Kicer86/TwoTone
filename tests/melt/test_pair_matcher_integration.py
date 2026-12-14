@@ -607,7 +607,7 @@ class PairMatcherIntegrationTest(MeltTestBase):
         )
         # Both files have 3s intros (grass / atoms). Common content starts at ~3s.
         # Start gaps must match the known intro duration within 1s tolerance.
-        # End gaps effectively 0 — boundary walk + snap reaches video edge.
+        # End gaps effectively 0 — verified extrapolation reaches the video edge.
         self.assertFalse(coverage["full_coverage"])
         self.assertAlmostEqual(coverage["lhs_start_gap_s"], 3.0, delta=1.0)
         self.assertAlmostEqual(coverage["rhs_start_gap_s"], 3.0, delta=1.0)
@@ -645,7 +645,7 @@ class PairMatcherIntegrationTest(MeltTestBase):
         )
         # LHS has 2s grass intro, RHS has 5s atoms intro.
         # Start gaps must match known intro durations within 1s tolerance.
-        # End gaps effectively 0 — boundary walk + snap reaches video edge.
+        # End gaps effectively 0 — verified extrapolation reaches the video edge.
         self.assertFalse(coverage["full_coverage"])
         self.assertAlmostEqual(coverage["lhs_start_gap_s"], 2.0, delta=1.0)
         self.assertAlmostEqual(coverage["rhs_start_gap_s"], 5.0, delta=1.0)

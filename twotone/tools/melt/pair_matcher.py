@@ -533,7 +533,7 @@ class PairMatcher:
         self,
         lhs_scene_changes: list[int],
         rhs_scene_changes: list[int],
-    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    ) -> None:
         """Phase 3: Extract frames around scene changes and log key frames."""
         scene_margin = 5
         lhs_scene_ranges = self._compute_frame_ranges(lhs_scene_changes, self.lhs.all_frames, margin=scene_margin)
@@ -555,8 +555,6 @@ class PairMatcher:
                     if timestamp in side.all_frames
                 ),
             )
-
-        return lhs_scene_ranges, rhs_scene_ranges
 
     def _extract_scene_frames_for(
         self,
@@ -1623,64 +1621,3 @@ class PairMatcher:
         )
         return debug_path
 
-    def _extract_and_refine_boundaries(
-        self,
-        matching_pairs: list[tuple[int, int]],
-        lhs_scene_ranges: list[tuple[int, int]],
-        rhs_scene_ranges: list[tuple[int, int]],
-        debug: DebugRoutines,
-    ) -> list[tuple[int, int]]:
-        """Phase 6: Extract remaining frames and refine boundary pairs."""
-        self.logger.info("Refining shared-content boundaries")
-
-        sides = (self.lhs, self.rhs)
-        lhs_boundary_ranges, rhs_boundary_ranges = (
-            self._complement_ranges(
-                scene_ranges,
-                max(int(info["frame_id"]) for info in side.all_frames.values()),
-            )
-            for side, scene_ranges in zip(sides, (lhs_scene_ranges, rhs_scene_ranges))
-        )
-        self.logger.info(
-            "Extracting boundary frames: %d for %s, %d for %s",
-            sum(e - s + 1 for s, e in lhs_boundary_ranges), self.lhs.label,
-            sum(e - s + 1 for s, e in rhs_boundary_ranges), self.rhs.label,
-        )
-
-        for side, boundary_ranges in zip(sides, (lhs_boundary_ranges, rhs_boundary_ranges)):
-            self.frame_comparison.extract_frames(
-                side.path, side.boundary_dir, boundary_ranges, side.all_frames,
-                f"Extracting boundary samples: {side.label}",
-            )
-
-        # Normalize the newly extracted boundary frames and merge.
-        for side in sides:
-            new_frames = {
-                timestamp: info
-                for timestamp, info in side.all_frames.items()
-                if info.get("path") is not None
-                and timestamp not in side.normalized_frames
-            }
-            if new_frames:
-                side.normalized_frames.update(self.frame_comparison.normalize_frames(
-                    new_frames, side.normalized_dir, prefix="b_",
-                    desc=f"Normalizing boundary samples: {side.label}",
-                ))
-
-        return self.boundary_search.refine_generic_boundaries(matching_pairs, debug)
-
-    @staticmethod
-    def _complement_ranges(
-        scene_ranges: list[tuple[int, int]], max_frame: int,
-    ) -> list[tuple[int, int]]:
-        """Return frame ranges NOT covered by *scene_ranges*."""
-        merged = sorted(scene_ranges)
-        gaps: list[tuple[int, int]] = []
-        cursor = 0
-        for start, end in merged:
-            if cursor < start:
-                gaps.append((cursor, start - 1))
-            cursor = max(cursor, end + 1)
-        if cursor <= max_frame:
-            gaps.append((cursor, max_frame))
-        return gaps
