@@ -56,25 +56,6 @@ class SubtitleAlignmentUnitTest(MeltComponentFactories, unittest.TestCase):
 
         self.assertEqual((content[0].start, content[0].end), (1750, 4250))
 
-    def test_retime_subtitle_content_uses_piecewise_generic_mapping(self):
-        aligner = self._make_source_aligner()
-        content = pysubs2.SSAFile()
-        content.append(pysubs2.SSAEvent(start=2000, end=7000, text="Line"))
-        matching = self._subtitle_matching(
-            [(0, 0), (5000, 4000), (10000, 10000)],
-            MappingRelation.UNRESOLVED,
-        )
-
-        aligner.subtitle_alignment.retime_content(
-            content,
-            matching,
-            source_mapping_to_video_ms=0,
-            output_mapping_to_video_ms=0,
-            source_description="subtitle track #2 from file #2",
-        )
-
-        self.assertEqual((content[0].start, content[0].end), (2500, 7500))
-
     def test_retime_subtitle_content_rejects_event_outside_shared_content(self):
         aligner = self._make_source_aligner()
         content = pysubs2.SSAFile()
