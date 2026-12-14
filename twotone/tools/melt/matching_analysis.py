@@ -481,20 +481,21 @@ def fit_linear_drift(
     max_p95_residual_frames: float,
     max_outlier_ratio: float,
     min_span_frames: int,
-    logger: logging.Logger,
-) -> tuple[float, float] | None:
-    """Fit a near-identity or nominal-FPS drift line with RANSAC."""
-    if len(lhs_frame_ids) < 4:
-        return None
+) -> tuple[float, float] | str:
+    """Fit a near-identity or nominal-FPS drift line with RANSAC.
+
+    Returns ``(slope, intercept)``, or why the pairs do not support one line.
+    """
+    pair_count = len(lhs_frame_ids)
+    if pair_count < 4:
+        return f"only {pair_count} matched pair(s); one line needs at least 4"
 
     lhs_span = float(np.max(lhs_frame_ids) - np.min(lhs_frame_ids))
     if lhs_span < min_span_frames:
-        logger.debug(
-            "Linear-drift check: matched frame span %.0f is below %d frames — skipping",
-            lhs_span,
-            min_span_frames,
+        return (
+            f"the matched pairs span only {lhs_span:.0f} frames; "
+            f"one line needs at least {min_span_frames}"
         )
-        return None
 
     ransac = RANSACRegressor(
         LinearRegression(),
@@ -504,25 +505,18 @@ def fit_linear_drift(
     ransac.fit(lhs_frame_ids.reshape(-1, 1), rhs_frame_ids)
     inliers = ransac.inlier_mask_
     if inliers is None:
-        inliers = np.ones(len(lhs_frame_ids), dtype=bool)
+        inliers = np.ones(pair_count, dtype=bool)
 
     inlier_count = int(np.sum(inliers))
     if inlier_count < 4:
-        logger.debug(
-            "Linear-drift check: only %d/%d pairs fit the model — skipping",
-            inlier_count,
-            len(lhs_frame_ids),
-        )
-        return None
+        return f"only {inlier_count} of {pair_count} matched pairs lie on one line"
 
-    outlier_ratio = 1.0 - inlier_count / len(lhs_frame_ids)
+    outlier_ratio = 1.0 - inlier_count / pair_count
     if outlier_ratio > max_outlier_ratio:
-        logger.debug(
-            "Linear-drift check: outlier ratio %.1f%% exceeds %.1f%% — skipping",
-            outlier_ratio * 100,
-            max_outlier_ratio * 100,
+        return (
+            f"{outlier_ratio:.0%} of {pair_count} matched pairs lie off the best "
+            f"line (limit {max_outlier_ratio:.0%})"
         )
-        return None
 
     model = LinearRegression()
     model.fit(lhs_frame_ids[inliers].reshape(-1, 1), rhs_frame_ids[inliers])
@@ -530,32 +524,26 @@ def fit_linear_drift(
     intercept = float(model.intercept_)
 
     if slope <= 0:
-        logger.debug("Linear-drift check: non-positive slope %.6f — skipping", slope)
-        return None
+        return f"the best line has a non-positive frame slope {slope:.6f}"
 
     nominal_fps_ratio = rhs_fps / lhs_fps if lhs_fps else 1.0
     slope_delta = min(abs(slope / anchor - 1.0) for anchor in (1.0, nominal_fps_ratio))
     if slope_delta > max_slope_delta:
-        logger.debug(
-            "Linear-drift check: slope=%.6f differs from both 1.0 and the fps ratio "
-            "%.6f by more than %.6f — skipping",
-            slope,
-            nominal_fps_ratio,
-            max_slope_delta,
+        return (
+            f"the best line's frame slope {slope:.6f} differs from both 1 and the "
+            f"frame-rate ratio {nominal_fps_ratio:.6f} by more than {max_slope_delta:.0%}"
         )
-        return None
 
     predicted_rhs = model.predict(lhs_frame_ids[inliers].reshape(-1, 1))
     residuals = np.abs(rhs_frame_ids[inliers] - predicted_rhs)
     median_residual = float(np.median(residuals))
     p95_residual = float(np.percentile(residuals, 95))
     if median_residual > max_median_residual_frames or p95_residual > max_p95_residual_frames:
-        logger.debug(
-            "Linear-drift check: residuals too high (median=%.2f, p95=%.2f) — skipping",
-            median_residual,
-            p95_residual,
+        return (
+            f"the matched pairs deviate from the best line by {median_residual:.2f} "
+            f"(median) / {p95_residual:.2f} (95th percentile) frames; limits "
+            f"{max_median_residual_frames:g} / {max_p95_residual_frames:g}"
         )
-        return None
 
     return (slope, intercept)
 

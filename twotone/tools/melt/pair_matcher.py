@@ -1179,7 +1179,19 @@ class PairMatcher:
         lhs_all_frames: FramesInfo,
         rhs_all_frames: FramesInfo,
     ) -> GlobalLinearFit | None:
+        """Return :meth:`fit_global_linear`'s fit, or ``None`` without one."""
+        fit = self.fit_global_linear(matching_pairs, lhs_all_frames, rhs_all_frames)
+        return fit if isinstance(fit, GlobalLinearFit) else None
+
+    def fit_global_linear(
+        self,
+        matching_pairs: list[tuple[int, int]],
+        lhs_all_frames: FramesInfo,
+        rhs_all_frames: FramesInfo,
+    ) -> GlobalLinearFit | str:
         """Detect a single global linear frame relationship over the matched pairs.
+
+        Returns the fit, or a description of why the pairs do not support it.
 
         Both files are assumed related by ``rhs_frame ~= slope*lhs_frame +
         intercept`` in presentation-timeline frame coordinates.  Unlike decode
@@ -1205,7 +1217,7 @@ class PairMatcher:
         builds, so it is deliberately avoided.
         """
         if len(matching_pairs) < 2:
-            return None
+            return f"only {len(matching_pairs)} matched pair(s)"
 
         try:
             lhs_frame_ids_by_timestamp = matching_analysis.timeline_frame_ids(lhs_all_frames, self.lhs.fps)
@@ -1217,7 +1229,7 @@ class PairMatcher:
                 [rhs_frame_ids_by_timestamp[r] for _, r in matching_pairs], dtype=float
             )
         except KeyError:
-            return None
+            return "a matched pair lies outside the decoded frame timeline"
 
         fit = matching_analysis.fit_constant_offset(
             lhs_frame_ids,
@@ -1231,7 +1243,7 @@ class PairMatcher:
         )
         is_constant_offset = fit is not None
         if fit is None:
-            fit = matching_analysis.fit_linear_drift(
+            drift = matching_analysis.fit_linear_drift(
                 lhs_frame_ids,
                 rhs_frame_ids,
                 lhs_fps=self.lhs.fps,
@@ -1241,10 +1253,11 @@ class PairMatcher:
                 max_p95_residual_frames=self._MAX_P95_RESIDUAL_FRAMES,
                 max_outlier_ratio=self._MAX_OUTLIER_RATIO,
                 min_span_frames=self._MIN_GLOBAL_LINEAR_SPAN_FRAMES,
-                logger=self.logger,
             )
-        if fit is None:
-            return None
+            if isinstance(drift, str):
+                self.logger.debug("No global linear relation: %s", drift)
+                return drift
+            fit = drift
         slope, intercept = fit
 
         time_scale = slope * self.lhs.fps / self.rhs.fps

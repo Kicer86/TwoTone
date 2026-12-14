@@ -117,3 +117,47 @@ class MatchingAnalysisUnitTest(unittest.TestCase):
         self.assertIsNone(
             matching_analysis.temporary_frame_offset_excursion(group, lhs_frames, rhs_frames),
         )
+
+    @staticmethod
+    def _fit_linear_drift(lhs_frame_ids, rhs_frame_ids):
+        import numpy as np
+        return matching_analysis.fit_linear_drift(
+            np.asarray(lhs_frame_ids, dtype=float),
+            np.asarray(rhs_frame_ids, dtype=float),
+            lhs_fps=25.0,
+            rhs_fps=24000 / 1001,
+            max_slope_delta=0.05,
+            max_median_residual_frames=1.5,
+            max_p95_residual_frames=4.0,
+            max_outlier_ratio=0.25,
+            min_span_frames=250,
+        )
+
+    def test_linear_drift_fits_a_constant_pal_speedup(self):
+        lhs = list(range(0, 50000, 1000))
+        slope, intercept = self._fit_linear_drift(lhs, [x * 0.95904 + 300 for x in lhs])
+
+        self.assertAlmostEqual(slope, 0.95904, places=5)
+        self.assertAlmostEqual(intercept, 300, places=2)
+
+    def test_linear_drift_explains_offset_steps_it_cannot_fit(self):
+        # A constant PAL speedup whose offset steps between several levels,
+        # as editorial differences between two prints produce.
+        lhs = list(range(0, 50000, 1000))
+        levels = (0, 12, -9, 30, -20)
+        rhs = [x * 0.95904 + levels[index // 10] for index, x in enumerate(lhs)]
+
+        self.assertRegex(
+            self._fit_linear_drift(lhs, rhs),
+            r"^\d+% of 50 matched pairs lie off the best line \(limit 25%\)$",
+        )
+
+    def test_linear_drift_explains_insufficient_pairs(self):
+        self.assertEqual(
+            self._fit_linear_drift([0, 1000, 2000], [0, 959, 1918]),
+            "only 3 matched pair(s); one line needs at least 4",
+        )
+        self.assertEqual(
+            self._fit_linear_drift([0, 50, 100, 150], [0, 48, 96, 144]),
+            "the matched pairs span only 150 frames; one line needs at least 250",
+        )
