@@ -1123,7 +1123,6 @@ class PairMatcherUnitTest(unittest.TestCase):
             result.unresolved_reason,
             r"^\d+% of 20 matched pairs lie off the best line \(limit 25%\)$",
         )
-        self.assertEqual(result.generic_content_discontinuities, ())
         self.assertEqual(result.content_discontinuities, ())
 
     def test_create_segments_mapping_keeps_unresolved_sparse_steps(self):

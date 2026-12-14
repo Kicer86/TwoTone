@@ -602,33 +602,6 @@ def log_timing_discontinuities(
         )
 
 
-def log_content_discontinuities(
-    logger: logging.Logger,
-    discontinuities: tuple[Discontinuity, ...],
-    *,
-    lhs_id: int,
-    rhs_id: int,
-    rhs_fps: float,
-    include_frame_deficit: bool,
-) -> None:
-    for lhs_from, lhs_to, rhs_from, rhs_to, deficit in discontinuities:
-        suffix = (
-            f", {deficit * rhs_fps / 1000:+.1f} frames"
-            if include_frame_deficit
-            else ""
-        )
-        logger.error(
-            "  Suspected content discontinuity: %s in #%d ↔ %s in #%d "
-            "(%+d ms%s)",
-            format_timestamp_range(lhs_from, lhs_to),
-            lhs_id,
-            format_timestamp_range(rhs_from, rhs_to),
-            rhs_id,
-            deficit,
-            suffix,
-        )
-
-
 class DebugRoutines:
     def __init__(self, debug_dir: str, lhs_all_frames: FramesInfo, rhs_all_frames: FramesInfo) -> None:
         self.it = 0

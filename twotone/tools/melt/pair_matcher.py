@@ -78,10 +78,6 @@ class SegmentsMappingResult(NamedTuple):
     # temporary offsets never pay for extracting every frame they span.
     dump_content_discontinuities: Callable[[Sequence[Discontinuity]], str | None] | None = None
     timing_discontinuity_debug_path: str | None = None
-    # Gaps the time-domain detector finds in a GENERIC mapping; its
-    # ``max(2000 ms, 2%)`` tolerance is far coarser than the frame-based
-    # global-linear classification.
-    generic_content_discontinuities: tuple[Discontinuity, ...] = ()
     # Why the matched pairs support no relation (``UNRESOLVED`` only).
     unresolved_reason: str | None = None
 

@@ -109,27 +109,6 @@ def validate_mapping(
             logger=logger,
         )
 
-    if matching.generic_content_discontinuities:
-        debug_routines.log_content_discontinuities(
-            logger,
-            matching.generic_content_discontinuities,
-            lhs_id=lhs_id,
-            rhs_id=rhs_id,
-            rhs_fps=matching.rhs_fps,
-            include_frame_deficit=(
-                matching.relation is MappingRelation.GLOBAL_LINEAR
-            ),
-        )
-        raise matching_failure_error(
-            "Unresolved suspected content discontinuities: insufficient evidence to rule out "
-            "holes in the scene sequence (e.g. commercial-break cuts) — patching "
-            f"{consumer} across such discontinuities is not supported yet",
-            lhs_id=lhs_id,
-            rhs_id=rhs_id,
-            context_label=context_label,
-            logger=logger,
-        )
-
     if not matching.mapping:
         raise matching_failure_error(
             f"Cannot align {consumer}: no shared video timeline mapping was found.",

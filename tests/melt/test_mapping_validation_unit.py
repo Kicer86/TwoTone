@@ -74,39 +74,6 @@ class MappingValidationTest(unittest.TestCase):
             str(raised.exception),
         )
 
-    def test_refuses_generic_content_gap(self):
-        with self.assertLogs("test.mapping_validation", level="ERROR"), \
-             self.assertRaises(RuntimeError) as raised:
-            self._validate(
-                _matching(generic_content_discontinuities=(GAP,)),
-                consumer="subtitle",
-                context_label="output #3",
-            )
-        self.assertIn(
-            "Content matching failed for output #3: "
-            "base file #1 ↔ source file #2.",
-            str(raised.exception),
-        )
-        self.assertIn(
-            "holes in the scene sequence", str(raised.exception),
-        )
-
-    def test_timing_step_is_reported_before_content_gaps(self):
-        with self.assertLogs("test.mapping_validation", level="ERROR"), \
-             self.assertRaises(RuntimeError) as raised:
-            self._validate(_matching(
-                timing_discontinuities=(TIMING_STEP,),
-                generic_content_discontinuities=(GAP,),
-            ), context_label="episode #4")
-        self.assertIn(
-            "Content matching failed for episode #4: "
-            "base file #1 ↔ source file #2.",
-            str(raised.exception),
-        )
-        self.assertIn(
-            "Unsupported audio timeline discontinuity", str(raised.exception),
-        )
-
     def test_temporary_frame_offset_limit_allows_only_compensated_excursion(self):
         lhs_timestamps = [0, 1000, 2000, 3000]
         rhs_timestamps = [0, 1000, 1800, 3000]
