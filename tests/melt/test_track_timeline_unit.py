@@ -1,8 +1,11 @@
+import json
 import logging
+import math
 import os
 import unittest
 from unittest.mock import Mock, patch
 
+from common import run_ffmpeg
 from parameterized import parameterized
 
 from melt.helpers import MeltComponentFactories, _FAKE_PROCESS_OK
@@ -53,6 +56,65 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "ffprobe failed"):
             timeline.media_info("/media/input.mkv")
+
+    def test_decoded_audio_duration_excludes_aac_priming_and_padding(self):
+        timeline = self._make_track_timeline()
+        expected_duration_ms = 1315
+        source_path = os.path.join(timeline.workspace.root, "source.flac")
+        output_path = os.path.join(timeline.workspace.root, "output.mka")
+
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-t", str(expected_duration_ms / 1000), "-c:a", "flac", source_path,
+        ], expected_path=source_path)
+        run_ffmpeg([
+            "-y", "-i", source_path, "-c:a", "aac", output_path,
+        ], expected_path=output_path)
+
+        container_duration_ms = video_utils.get_video_duration(output_path)
+        self.assertNotEqual(container_duration_ms, expected_duration_ms)
+        measured_duration_ms = timeline.decoded_audio_duration_ms(output_path, 0)
+        self.assertGreaterEqual(measured_duration_ms, expected_duration_ms)
+        self.assertLessEqual(
+            measured_duration_ms - expected_duration_ms,
+            math.ceil(1024 * 1000 / 48000),
+        )
+
+    def test_decoded_audio_duration_uses_samples_not_rounded_packet_times(self):
+        timeline = self._make_track_timeline()
+        packets = [
+            {"pts_time": str(index * 0.021), "duration_time": "0.021"}
+            for index in range(63)
+        ]
+        packets[0]["side_data_list"] = [{
+            "side_data_type": "Skip Samples",
+            "skip_samples": 1024,
+            "discard_padding": 0,
+        }]
+        packets[-1]["duration_time"] = "0.020"
+        packets[-1]["side_data_list"] = [{
+            "side_data_type": "Skip Samples",
+            "skip_samples": 0,
+            "discard_padding": 368,
+        }]
+        info = {"streams": [{
+            "codec_type": "audio",
+            "index": 0,
+            "codec_name": "aac",
+            "sample_rate": "48000",
+            "initial_padding": 1024,
+        }]}
+        ffprobe_result = Mock(
+            returncode=0,
+            stdout=json.dumps({"packets": packets}),
+            stderr="",
+        )
+
+        with patch.object(video_utils, "get_video_full_info", return_value=info), \
+             patch.object(process_utils, "start_process", return_value=ffprobe_result):
+            duration_ms = timeline.decoded_audio_duration_ms("/work/output.mka", 0)
+
+        self.assertEqual(duration_ms, 1315)
 
     @parameterized.expand([
         ("absorbed", "0.500000", False),

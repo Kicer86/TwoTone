@@ -22,6 +22,8 @@ original timestamps and CodecDelay and does not enter this flow:
   deterministically (via an ADTS remux that strips the CodecDelay signalling),
   so every downstream step works in a priming-free FLAC domain and AAC is
   encoded exactly once.
+- ``decoded_audio_duration_ms`` measures the playable samples after decoder
+  skip/discard padding instead of trusting a padded container duration.
 - ``audio_mkvmerge_normalization_reason`` says when a raw mkvmerge remux would
   re-introduce the build dependency and why the FLAC-domain flow is required.
 
@@ -31,6 +33,7 @@ on.  Input files are read from the run's shared media probe, the same data
 analysis planned with; files generated during the run are probed directly.
 """
 
+import json
 import logging
 import os
 from typing import Any
@@ -41,6 +44,8 @@ from .melt_common import AudioStreamRef
 
 # Containers whose stream start offsets mkvmerge preserves on remux.
 _MKVMERGE_PRESERVES_START_EXTENSIONS = frozenset({".mkv", ".mk3d", ".mka", ".webm"})
+# ffmpeg's native AAC encoder used by AudioPatcher emits AAC-LC access units.
+_AAC_LC_SAMPLES_PER_PACKET = 1024
 
 
 def mkvmerge_preserves_start(path: str) -> bool:
@@ -115,6 +120,87 @@ class TrackTimeline:
 
     def audio_stream_info(self, stream: AudioStreamRef) -> dict[str, Any] | None:
         return self.stream_info(stream.path, "audio", stream.ffprobe_stream_index)
+
+    def decoded_audio_duration_ms(self, path: str, ffprobe_stream_index: int) -> int:
+        """Return playable audio duration, excluding codec priming and padding.
+
+        Matroska's container duration includes AAC priming, while ffmpeg builds
+        disagree whether ``-show_frames`` exposes or consumes the skip/discard
+        padding.  Older Matroska muxers also round packet timestamps, so AAC is
+        measured in exact access-unit samples minus its signalled leading skip
+        and trailing discard.  If the muxer omits trailing discard entirely,
+        the result can overstate the playable duration by less than one AAC
+        access unit; callers account for that unavoidable codec budget.
+        Other codecs use their packet timeline.
+        """
+        stream = self.stream_info(path, "audio", ffprobe_stream_index)
+        if stream is None:
+            raise RuntimeError(
+                f"ffprobe audio stream #{ffprobe_stream_index} not found in {path}."
+            )
+        try:
+            sample_rate = int(stream["sample_rate"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise RuntimeError(
+                f"Could not determine audio sample rate for stream "
+                f"#{ffprobe_stream_index} in {path}."
+            ) from error
+        if sample_rate <= 0:
+            raise RuntimeError(
+                f"Invalid audio sample rate for stream #{ffprobe_stream_index} in {path}."
+            )
+
+        result = process_utils.start_process("ffprobe", [
+            "-v", "error",
+            "-select_streams", str(ffprobe_stream_index),
+            "-show_packets",
+            "-show_entries", "packet=pts_time,duration_time,side_data_list",
+            "-of", "json",
+            path,
+        ], logger=self.logger)
+        process_utils.raise_on_error(result)
+        try:
+            packets = json.loads(result.stdout).get("packets", [])
+            if not isinstance(packets, list) or not packets:
+                raise ValueError("no audio packets")
+
+            if stream.get("codec_name") == "aac":
+                def packet_padding(field: str) -> int:
+                    return max((
+                        int(side_data.get(field) or 0)
+                        for packet in packets
+                        for side_data in packet.get("side_data_list", [])
+                    ), default=0)
+
+                initial_padding = int(stream.get("initial_padding") or 0)
+                leading_padding = max(
+                    initial_padding,
+                    packet_padding("skip_samples"),
+                )
+                trailing_padding = packet_padding("discard_padding")
+                playable_samples = (
+                    len(packets) * _AAC_LC_SAMPLES_PER_PACKET
+                    - leading_padding
+                    - trailing_padding
+                )
+                playable_duration_ms = round(playable_samples * 1000 / sample_rate)
+            else:
+                playable_end_s = max(
+                    float(packet["pts_time"]) + float(packet["duration_time"])
+                    for packet in packets
+                    if "pts_time" in packet and "duration_time" in packet
+                )
+                playable_duration_ms = round(playable_end_s * 1000)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            raise RuntimeError(
+                f"Could not determine decoded audio duration for stream "
+                f"#{ffprobe_stream_index} in {path}."
+            ) from error
+        if playable_duration_ms <= 0:
+            raise RuntimeError(
+                f"Decoded audio stream #{ffprobe_stream_index} in {path} is empty."
+            )
+        return playable_duration_ms
 
     @staticmethod
     def stream_start_offset_ms(stream: dict[str, Any] | None) -> int:

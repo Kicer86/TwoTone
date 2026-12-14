@@ -473,6 +473,29 @@ class PairMatcherUnitTest(unittest.TestCase):
 
         normalize.assert_not_called()
 
+    def test_single_pair_boundary_search_uses_rhs_over_lhs_fps_ratio(self):
+        search = self._make_boundary_search(lhs_fps=25.0, rhs_fps=50.0)
+        lhs = self._make_frames([0, 500, 1000, 1500], "lhs")
+        rhs = self._make_frames([0, 500, 1000, 1500], "rhs")
+        ratios = []
+
+        def keep_boundary(context, _gap_seconds):
+            ratios.append(context.ratio)
+            return context.anchor, False
+
+        with patch.object(search, "_edge_content_matches", return_value=False), \
+             patch.object(search, "_find_boundary", side_effect=keep_boundary):
+            search.look_for_boundaries(
+                lhs,
+                rhs,
+                (1000, 500),
+                (1000, 500),
+                cutoff=20,
+                extrapolate=False,
+            )
+
+        self.assertEqual(ratios, [2.0, 2.0])
+
     # ---- _extrapolate_through_low_entropy ----
 
     def test_extrapolate_pure_low_entropy_lhs_extends(self):
@@ -1807,7 +1830,8 @@ class PairMatcherUnitTest(unittest.TestCase):
                     return lhs_ts == rhs_ts
 
                 with self._patch_verify_ctx(), \
-                     patch.object(frame_comparison.FrameComparison, 'boundary_content_matches', side_effect=matches) as verify:
+                     patch.object(frame_comparison.FrameComparison, 'boundary_content_matches', side_effect=matches) as verify, \
+                     patch.object(BoundarySearch, '_is_recovery_boundary_match', return_value=False):
                     result = pm.boundary_search.extrapolate_and_verify_global_linear(
                         [(2000, 2000), (6000, 6000)]
                     )
@@ -1832,7 +1856,8 @@ class PairMatcherUnitTest(unittest.TestCase):
             return lhs_ts == rhs_ts and (lhs_ts == 0 or lhs_ts >= 1000)
 
         with self._patch_verify_ctx(), \
-             patch.object(frame_comparison.FrameComparison, 'boundary_content_matches', side_effect=content_matches):
+             patch.object(frame_comparison.FrameComparison, 'boundary_content_matches', side_effect=content_matches), \
+             patch.object(BoundarySearch, '_is_recovery_boundary_match', return_value=False):
             result = pm.boundary_search.extrapolate_and_verify_global_linear(
                 matching_pairs
             )
@@ -1852,6 +1877,80 @@ class PairMatcherUnitTest(unittest.TestCase):
         # No extension — divergent intro/outro is not crossed.
         self.assertEqual(result[0], (3000, 3000))
         self.assertEqual(result[-1], (6000, 6000))
+
+    def test_verified_extrapolation_recovers_after_temporary_degradation(self):
+        """A bounded blurry region must not hide matching rich content before it."""
+        pm = self._make_pm_with_frames(
+            list(range(0, 10040, 40)),
+            list(range(0, 10040, 40)),
+        )
+
+        def matches(_context, lhs_timestamp, rhs_timestamp):
+            return lhs_timestamp == rhs_timestamp and not 2000 <= lhs_timestamp < 6000
+
+        with self._patch_verify_ctx(), \
+             patch.object(
+                 frame_comparison.FrameComparison,
+                 'boundary_content_matches',
+                 side_effect=matches,
+             ), \
+             patch.object(BoundarySearch, '_is_recovery_boundary_match', return_value=True):
+            result = pm.boundary_search.extrapolate_and_verify_global_linear(
+                [(6000, 6000), (8000, 8000)]
+            )
+
+        self.assertEqual(result[0], (0, 0))
+
+    def test_verified_extrapolation_does_not_recover_through_black_edge(self):
+        """Several shared black samples cannot bridge a divergent intro."""
+        pm = self._make_pm_with_frames(
+            list(range(0, 10040, 40)),
+            list(range(0, 10040, 40)),
+        )
+
+        def matches(_context, lhs_timestamp, rhs_timestamp):
+            return lhs_timestamp == rhs_timestamp and lhs_timestamp < 2000
+
+        with self._patch_verify_ctx(), \
+             patch.object(
+                 frame_comparison.FrameComparison,
+                 'boundary_content_matches',
+                 side_effect=matches,
+             ), \
+             patch.object(BoundarySearch, '_is_recovery_boundary_match', return_value=False):
+            result = pm.boundary_search.extrapolate_and_verify_global_linear(
+                [(6000, 6000), (8000, 8000)]
+            )
+
+        self.assertEqual(result[0], (6000, 6000))
+
+    def test_boundary_recovery_uses_phash_for_flat_lit_frames(self):
+        """Recovery evidence must not depend on an encoder-sensitive entropy cutoff."""
+        pm = self._make_pm_with_frames([0], [0])
+        matching = self._make_verify_ctx(
+            {"/l.png": 0, "/r.png": 80},
+            cutoff=96,
+            lhs_images={0: "/l.png"},
+            rhs_images={0: "/r.png"},
+        )
+        divergent = self._make_verify_ctx(
+            {"/l.png": 0, "/r.png": 124},
+            cutoff=96,
+            lhs_images={0: "/l.png"},
+            rhs_images={0: "/r.png"},
+        )
+
+        with self._patch_entropy({"/l.png": 3.0, "/r.png": 3.0}):
+            self.assertTrue(
+                pm.boundary_search._is_recovery_boundary_match(matching, 0, 0)
+            )
+            self.assertFalse(
+                pm.boundary_search._is_recovery_boundary_match(divergent, 0, 0)
+            )
+        with self._patch_entropy({"/l.png": 0.0, "/r.png": 0.0}):
+            self.assertFalse(
+                pm.boundary_search._is_recovery_boundary_match(matching, 0, 0)
+            )
 
     def test_verified_extrapolation_snaps_equal_length_lead_in_to_edge(self):
         """A small fit residual at the lhs edge snaps the rhs onto its edge → (0,0)."""
