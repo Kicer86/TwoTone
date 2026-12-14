@@ -1831,7 +1831,7 @@ class PairMatcherUnitTest(unittest.TestCase):
 
                 with self._patch_verify_ctx(), \
                      patch.object(frame_comparison.FrameComparison, 'boundary_content_matches', side_effect=matches) as verify, \
-                     patch.object(BoundarySearch, '_is_rich_boundary_match', return_value=False):
+                     patch.object(BoundarySearch, '_is_recovery_boundary_match', return_value=False):
                     result = pm.boundary_search.extrapolate_and_verify_global_linear(
                         [(2000, 2000), (6000, 6000)]
                     )
@@ -1857,7 +1857,7 @@ class PairMatcherUnitTest(unittest.TestCase):
 
         with self._patch_verify_ctx(), \
              patch.object(frame_comparison.FrameComparison, 'boundary_content_matches', side_effect=content_matches), \
-             patch.object(BoundarySearch, '_is_rich_boundary_match', return_value=False):
+             patch.object(BoundarySearch, '_is_recovery_boundary_match', return_value=False):
             result = pm.boundary_search.extrapolate_and_verify_global_linear(
                 matching_pairs
             )
@@ -1894,7 +1894,7 @@ class PairMatcherUnitTest(unittest.TestCase):
                  'boundary_content_matches',
                  side_effect=matches,
              ), \
-             patch.object(BoundarySearch, '_is_rich_boundary_match', return_value=True):
+             patch.object(BoundarySearch, '_is_recovery_boundary_match', return_value=True):
             result = pm.boundary_search.extrapolate_and_verify_global_linear(
                 [(6000, 6000), (8000, 8000)]
             )
@@ -1917,12 +1917,40 @@ class PairMatcherUnitTest(unittest.TestCase):
                  'boundary_content_matches',
                  side_effect=matches,
              ), \
-             patch.object(BoundarySearch, '_is_rich_boundary_match', return_value=False):
+             patch.object(BoundarySearch, '_is_recovery_boundary_match', return_value=False):
             result = pm.boundary_search.extrapolate_and_verify_global_linear(
                 [(6000, 6000), (8000, 8000)]
             )
 
         self.assertEqual(result[0], (6000, 6000))
+
+    def test_boundary_recovery_uses_phash_for_flat_lit_frames(self):
+        """Recovery evidence must not depend on an encoder-sensitive entropy cutoff."""
+        pm = self._make_pm_with_frames([0], [0])
+        matching = self._make_verify_ctx(
+            {"/l.png": 0, "/r.png": 80},
+            cutoff=96,
+            lhs_images={0: "/l.png"},
+            rhs_images={0: "/r.png"},
+        )
+        divergent = self._make_verify_ctx(
+            {"/l.png": 0, "/r.png": 124},
+            cutoff=96,
+            lhs_images={0: "/l.png"},
+            rhs_images={0: "/r.png"},
+        )
+
+        with self._patch_entropy({"/l.png": 3.0, "/r.png": 3.0}):
+            self.assertTrue(
+                pm.boundary_search._is_recovery_boundary_match(matching, 0, 0)
+            )
+            self.assertFalse(
+                pm.boundary_search._is_recovery_boundary_match(divergent, 0, 0)
+            )
+        with self._patch_entropy({"/l.png": 0.0, "/r.png": 0.0}):
+            self.assertFalse(
+                pm.boundary_search._is_recovery_boundary_match(matching, 0, 0)
+            )
 
     def test_verified_extrapolation_snaps_equal_length_lead_in_to_edge(self):
         """A small fit residual at the lhs edge snaps the rhs onto its edge → (0,0)."""

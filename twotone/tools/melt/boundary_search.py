@@ -664,7 +664,7 @@ class BoundarySearch:
                 best = lhs_sample[0], rhs_sample[0]
                 gap_samples = 0
                 recovery_matches = 0
-            elif matched_pair is not None and self._is_rich_boundary_match(
+            elif matched_pair is not None and self._is_recovery_boundary_match(
                 verify_context,
                 *matched_pair,
             ):
@@ -706,17 +706,20 @@ class BoundarySearch:
                 return lhs_timestamp, candidate[1]
         return None
 
-    def _is_rich_boundary_match(
+    def _is_recovery_boundary_match(
         self,
         verify_context: BoundaryVerifyContext,
         lhs_timestamp: int,
         rhs_timestamp: int,
     ) -> bool:
-        """Whether a verified pair has enough detail to prove recovery.
+        """Whether a verified pair independently proves boundary recovery.
 
         Shared black frames may occur again at the edge of genuinely different
         intros/outros, so they can verify an uninterrupted walk but cannot
-        reconnect one after a run of mismatches.
+        reconnect one after a run of mismatches.  Flat-but-lit frames are
+        allowed only when their pHash independently passes the calibrated
+        content cutoff; this avoids making recovery depend on encoder-specific
+        entropy around the generic rich-frame threshold.
         """
         lhs_path = self.comparison.comparison_image(
             verify_context.lhs,
@@ -728,12 +731,16 @@ class BoundarySearch:
         )
         if lhs_path is None or rhs_path is None:
             return False
-        return (
-            image_utils.image_entropy(lhs_path)
-            > frame_comparison.RICH_FRAME_ENTROPY
-            and image_utils.image_entropy(rhs_path)
-            > frame_comparison.RICH_FRAME_ENTROPY
+        if min(
+            image_utils.image_entropy(lhs_path),
+            image_utils.image_entropy(rhs_path),
+        ) < frame_comparison.BLACK_FRAME_ENTROPY:
+            return False
+        distance = abs(
+            verify_context.phash.get(lhs_path)
+            - verify_context.phash.get(rhs_path)
         )
+        return distance <= verify_context.cutoff
 
     def _matched_predicted_pair(
         self,
