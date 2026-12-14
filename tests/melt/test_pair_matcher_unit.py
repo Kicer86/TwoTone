@@ -1190,7 +1190,7 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch('twotone.tools.melt.pair_matcher.DebugRoutines') as debug_cls, \
              patch.object(frame_comparison.FrameComparison, 'normalize_frames', side_effect=fake_normalize), \
              patch.object(PairMatcher, '_make_pairs', return_value=[(40, 40)]), \
-             patch.object(PairMatcher, 'detect_global_linear', return_value=fit), \
+             patch.object(PairMatcher, 'fit_global_linear', return_value=fit), \
              patch.object(BoundarySearch, 'extrapolate_and_verify_global_linear', return_value=extrapolated_pairs) as extrap, \
              patch.object(PairMatcher, '_extract_and_refine_boundaries', side_effect=AssertionError("refine walk must not run for global-linear")), \
              patch.object(BoundarySearch, 'snap_to_edges', side_effect=AssertionError("edge snap must not run for global-linear")):
@@ -1235,7 +1235,7 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch.object(pm, '_log_relation_diagnostics'), \
              patch.object(
                  PairMatcher,
-                 'detect_global_linear',
+                 'fit_global_linear',
                  side_effect=[initial_fit, refined_fit],
              ) as detect, \
              patch.object(
@@ -1289,7 +1289,7 @@ class PairMatcherUnitTest(unittest.TestCase):
              ), \
              patch.object(
                  PairMatcher,
-                 'detect_global_linear',
+                 'fit_global_linear',
                  side_effect=[initial_fit, cleaned_fit],
              ), \
              patch.object(
@@ -1365,23 +1365,30 @@ class PairMatcherUnitTest(unittest.TestCase):
                  side_effect=AssertionError("obsolete fit used for boundary prediction"),
              ), \
              patch.object(
-                 pm,
-                 '_extract_and_refine_boundaries',
-                 return_value=refined_pairs,
-             ) as refine_boundaries, \
-             patch.object(pm.boundary_search, 'snap_to_edges', return_value=refined_pairs), \
+                 pm.frame_comparison,
+                 'extract_frames',
+                 side_effect=AssertionError("unresolved mapping extracted boundary frames"),
+             ), \
              patch('twotone.tools.melt.pair_matcher.DebugRoutines'):
             result = pm.create_segments_mapping()
 
+        # Smooth timing variation the refinement exposed is not evidence of
+        # variable playback speed: without a certified relation the mapping
+        # stays unresolved and no boundary search runs.
         self.assertEqual(result.mapping, refined_pairs)
-        self.assertEqual(result.relation, MappingRelation.GENERIC)
+        self.assertEqual(result.relation, MappingRelation.UNRESOLVED)
         self.assertIsNone(result.frame_slope)
-        refine_boundaries.assert_called_once()
+        self.assertRegex(result.unresolved_reason, r"lie off the best line")
 
-    def test_create_segments_mapping_reports_generic_content_gaps(self):
-        # 20 s of the source are missing between the second and third pair.
-        pairs = [(0, 0), (100000, 100000), (200000, 180000), (300000, 280000)]
-        pm = self._make_pair_matcher()
+    def test_create_segments_mapping_leaves_uncertified_pairs_unresolved(self):
+        # 25 fps anchors 100 s apart; from the tenth interval on the source
+        # lacks 15 frames (600 ms).  One line does not fit, and the time-domain
+        # max(2000 ms, 2%) tolerance would not notice the step either.
+        pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=25.0)
+        pm.lhs.all_frames = self._make_frames(list(range(0, 1900001, 40)), prefix="lhs")
+        pm.rhs.all_frames = self._make_frames(list(range(0, 1900001, 40)), prefix="rhs")
+        pairs = [(i * 100000, i * 100000 - (600 if i >= 10 else 0)) for i in range(20)]
+        self.assertEqual(matching_analysis.find_content_discontinuities(pairs), [])
 
         with patch.object(pm, '_analysis_result_for'), \
              patch.object(pm, '_detect_scenes', return_value=([], [])), \
@@ -1390,17 +1397,21 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch.object(pm, '_normalize_extracted', return_value=({}, {})), \
              patch.object(pm, '_match_key_frames', return_value=pairs), \
              patch.object(pm, '_log_relation_diagnostics'), \
-             patch.object(pm, 'detect_global_linear', return_value=None), \
-             patch.object(pm, '_extract_and_refine_boundaries', return_value=pairs), \
-             patch.object(pm.boundary_search, 'snap_to_edges', return_value=pairs), \
+             patch.object(
+                 pm.frame_comparison,
+                 'extract_frames',
+                 side_effect=AssertionError("unresolved mapping extracted boundary frames"),
+             ), \
              patch('twotone.tools.melt.pair_matcher.DebugRoutines'):
             result = pm.create_segments_mapping()
 
-        self.assertEqual(result.relation, MappingRelation.GENERIC)
-        self.assertEqual(
-            [gap[:4] for gap in result.generic_content_discontinuities],
-            [(100000, 200000, 100000, 180000)],
+        self.assertEqual(result.relation, MappingRelation.UNRESOLVED)
+        self.assertEqual(result.mapping, pairs)
+        self.assertRegex(
+            result.unresolved_reason,
+            r"^\d+% of 20 matched pairs lie off the best line \(limit 25%\)$",
         )
+        self.assertEqual(result.generic_content_discontinuities, ())
         self.assertEqual(result.content_discontinuities, ())
 
     def test_create_segments_mapping_keeps_unresolved_sparse_steps(self):
@@ -1567,7 +1578,6 @@ class PairMatcherUnitTest(unittest.TestCase):
                      ), \
                      patch.object(debug_routines, 'summarize_pairs'), \
                      patch.object(pm.boundary_search, 'extrapolate_and_verify_global_linear', return_value=pairs) as extrapolate, \
-                     patch.object(pm, '_extract_and_refine_boundaries', return_value=pairs) as generic, \
                      patch('twotone.tools.melt.pair_matcher.DebugRoutines') as debug_type:
                     debug_type.return_value.dump_timing_discontinuities.return_value = "/tmp/timing-debug"
                     result = pm.create_segments_mapping()
@@ -1580,7 +1590,6 @@ class PairMatcherUnitTest(unittest.TestCase):
                 )
                 debug_type.return_value.dump_timing_discontinuities.assert_called_once()
                 extrapolate.assert_not_called()
-                generic.assert_not_called()
 
     def test_create_segments_mapping_preserves_linear_pts_with_nominal_fps_rounding(self):
         pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=24.99)
@@ -3130,13 +3139,12 @@ class PairMatcherUnitTest(unittest.TestCase):
         expected = [p for i, p in enumerate(base) if i not in (10, 30)]
         self.assertEqual(result, expected)
 
-    # ---- detect_global_linear on refined generic pairs ----
+    # ---- detect_global_linear on refined pairs ----
 
     def test_detect_global_linear_certifies_refined_linear_pairs(self):
         # 24 fps base vs a 25 fps frame-for-frame transfer: the refined pairs
         # lie on one line, so the detection certifies the frame relation and
-        # the implied time scale — earning the mapping the verified boundary
-        # extension in the GENERIC branch.
+        # the implied time scale.
         pm = self._make_pair_matcher(lhs_fps=24.0, rhs_fps=25.0)
         pm.lhs.all_frames = {i * 500: {"frame_id": i * 12} for i in range(121)}
         pm.rhs.all_frames = {i * 480: {"frame_id": i * 12} for i in range(121)}
@@ -3151,8 +3159,7 @@ class PairMatcherUnitTest(unittest.TestCase):
 
     def test_detect_global_linear_rejects_piecewise_refined_pairs(self):
         # 7 s of content missing on the rhs side halfway through: the pairs do
-        # not lie on one line, so no boundary predictor may be built and the
-        # edges stay where the content search left them.
+        # not lie on one line, so no boundary predictor may be built.
         pm = self._make_pair_matcher(lhs_fps=24.0, rhs_fps=24.0)
         pm.lhs.all_frames = {i * 500: {"frame_id": i * 12} for i in range(121)}
         pm.rhs.all_frames = {i * 500: {"frame_id": i * 12} for i in range(121)}
@@ -3173,7 +3180,7 @@ class SegmentsMappingResultTest(unittest.TestCase):
             lhs_all_frames={40: {"frame_id": 1, "path": None}, 0: {"frame_id": 0, "path": None},
                             80: {"frame_id": 2, "path": None}},
             rhs_all_frames={},
-            relation=MappingRelation.GENERIC,
+            relation=MappingRelation.UNRESOLVED,
             lhs_fps=25.0,
             rhs_fps=25.0,
         )

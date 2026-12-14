@@ -62,7 +62,7 @@ class SubtitleAlignmentUnitTest(MeltComponentFactories, unittest.TestCase):
         content.append(pysubs2.SSAEvent(start=2000, end=7000, text="Line"))
         matching = self._subtitle_matching(
             [(0, 0), (5000, 4000), (10000, 10000)],
-            MappingRelation.GENERIC,
+            MappingRelation.UNRESOLVED,
         )
 
         aligner.subtitle_alignment.retime_content(

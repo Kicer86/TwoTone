@@ -26,9 +26,8 @@ GlobalLinearDiscontinuityReport = matching_analysis.GlobalLinearDiscontinuityRep
 
 
 class MappingRelation(enum.Enum):
-    """Detected relation between matching video frames."""
+    """Timeline relation the matched content supports."""
 
-    GENERIC = "generic"
     # The two files are related by a single global linear frame map
     # ``rhs_frame ~= slope*lhs_frame + intercept`` (a constant frame offset is
     # the ``slope == 1`` special case).  The audio is placed with one global
@@ -37,6 +36,10 @@ class MappingRelation(enum.Enum):
     # speedup vs 24 fps.  The boundaries themselves come from the content-aware
     # walk, not from the fit.
     GLOBAL_LINEAR = "global_linear"
+    # The matched pairs do not support a relation melt can describe.  A
+    # failed global-linear certification is not evidence of variable playback
+    # speed or of any other relation; ``unresolved_reason`` says what failed.
+    UNRESOLVED = "unresolved"
 
 
 class GlobalLinearFit(NamedTuple):
@@ -79,6 +82,8 @@ class SegmentsMappingResult(NamedTuple):
     # ``max(2000 ms, 2%)`` tolerance is far coarser than the frame-based
     # global-linear classification.
     generic_content_discontinuities: tuple[Discontinuity, ...] = ()
+    # Why the matched pairs support no relation (``UNRESOLVED`` only).
+    unresolved_reason: str | None = None
 
     # Track alignment needs only the extent of each decoded timeline; the
     # per-frame caches above serve diagnostics.
@@ -375,7 +380,7 @@ class PairMatcher:
             rhs_analysis,
         )
         self._probe_frames(lhs_analysis, rhs_analysis)
-        lhs_scene_ranges, rhs_scene_ranges = self._extract_scene_frames(lhs_scene_changes, rhs_scene_changes)
+        self._extract_scene_frames(lhs_scene_changes, rhs_scene_changes)
         lhs_key_frames, rhs_key_frames = self._normalize_extracted(
             lhs_scene_changes, rhs_scene_changes,
         )
@@ -394,36 +399,38 @@ class PairMatcher:
         # understood without enabling --verbose.
         self._log_relation_diagnostics(matching_pairs)
 
-        matching_pairs, global_linear_fit, timing_discontinuities, content_discontinuities = (
+        matching_pairs, fit, timing_discontinuities, content_discontinuities = (
             self._certify_global_linear(
                 matching_pairs, lhs_scene_changes, rhs_scene_changes,
             )
         )
+        global_linear_fit = fit if isinstance(fit, GlobalLinearFit) else None
+        unresolved_reason = fit if isinstance(fit, str) else None
 
         relation = (
             MappingRelation.GLOBAL_LINEAR
             if global_linear_fit is not None
-            else MappingRelation.GENERIC
+            else MappingRelation.UNRESOLVED
         )
         timing_discontinuity_debug_path: str | None = None
-        generic_content_discontinuities: tuple[Discontinuity, ...] = ()
         if timing_discontinuities:
             timing_discontinuity_debug_path = self._report_timing_discontinuities(
                 matching_pairs, timing_discontinuities, relation, debug,
             )
-        elif not self._has_content_gap(content_discontinuities):
-            matching_pairs = self._extend_boundaries(
+        elif global_linear_fit is not None and not self._has_content_gap(content_discontinuities):
+            # The certified pairs' observed span predicts shared content
+            # toward each video edge; an extension is kept only where the
+            # predicted pair is content-verified (same frame, or both
+            # low-entropy black).  A genuinely different intro/outro fails
+            # verification and the boundary stays at the outermost real match.
+            matching_pairs = self.boundary_search.extrapolate_and_verify_global_linear(
                 matching_pairs,
-                global_linear_fit,
-                lhs_scene_ranges,
-                rhs_scene_ranges,
-                debug,
             )
+            debug.dump_matches(matching_pairs, "after verified global-linear extrapolation")
+        if unresolved_reason is not None:
+            self.logger.info("Mapping relation unresolved: %s", unresolved_reason)
+        else:
             self.logger.info("Mapping relation chosen: %s", relation.value)
-            if relation is MappingRelation.GENERIC:
-                generic_content_discontinuities = tuple(
-                    matching_analysis.find_content_discontinuities(matching_pairs)
-                )
 
         return SegmentsMappingResult(
             mapping=matching_pairs,
@@ -441,7 +448,7 @@ class PairMatcher:
                 else None
             ),
             timing_discontinuity_debug_path=timing_discontinuity_debug_path,
-            generic_content_discontinuities=generic_content_discontinuities,
+            unresolved_reason=unresolved_reason,
         )
 
     def _log_relation_diagnostics(self, matching_pairs: list[tuple[int, int]]) -> None:
@@ -1124,7 +1131,7 @@ class PairMatcher:
         rhs_scene_changes: list[int],
     ) -> tuple[
         list[tuple[int, int]],
-        GlobalLinearFit | None,
+        GlobalLinearFit | str,
         tuple[Discontinuity, ...],
         tuple[Discontinuity, ...],
     ]:
@@ -1137,15 +1144,13 @@ class PairMatcher:
         must certify the relation again before it can determine boundary
         prediction or the audio strategy.
 
-        Returns the final pairs, the certified fit (``None`` for the generic
-        path), the timing discontinuities and the content discontinuities
-        local scene evidence could not resolve.
+        Returns the final pairs, the certified fit (or why the final pairs do
+        not support one), the timing discontinuities and the content
+        discontinuities local scene evidence could not resolve.
         """
-        fit = self.detect_global_linear(
-            matching_pairs, self.lhs.all_frames, self.rhs.all_frames,
-        )
-        if fit is None:
-            return matching_pairs, None, (), ()
+        fit = self._fit_global_linear(matching_pairs)
+        if not isinstance(fit, GlobalLinearFit):
+            return matching_pairs, fit, (), ()
 
         initial_frame_slope = fit.slope
         report = self._classify_discontinuities(matching_pairs, initial_frame_slope)
@@ -1156,12 +1161,10 @@ class PairMatcher:
             )
             if cleaned_pairs != matching_pairs:
                 matching_pairs = cleaned_pairs
-                fit = self.detect_global_linear(
-                    matching_pairs, self.lhs.all_frames, self.rhs.all_frames,
-                )
+                fit = self._fit_global_linear(matching_pairs)
                 report = self._classify_discontinuities(
                     matching_pairs,
-                    fit.slope if fit is not None else initial_frame_slope,
+                    fit.slope if isinstance(fit, GlobalLinearFit) else initial_frame_slope,
                 )
 
         if report.content:
@@ -1169,9 +1172,12 @@ class PairMatcher:
                 matching_pairs,
                 lhs_scene_changes,
                 rhs_scene_changes,
-                frame_slope=fit.slope if fit is not None else initial_frame_slope,
+                frame_slope=fit.slope if isinstance(fit, GlobalLinearFit) else initial_frame_slope,
             )
         return matching_pairs, fit, tuple(report.timing), tuple(report.content)
+
+    def _fit_global_linear(self, matching_pairs: list[tuple[int, int]]) -> GlobalLinearFit | str:
+        return self.fit_global_linear(matching_pairs, self.lhs.all_frames, self.rhs.all_frames)
 
     def detect_global_linear(
         self,
@@ -1209,9 +1215,9 @@ class PairMatcher:
 
         This method only *detects* the relation and returns the fit; it does
         **not** decide the first/last common pair.  The boundaries are found by
-        the content/entropy-aware boundary walk (shared with the GENERIC path),
-        which uses the certified pairs' full observed timestamp correspondence as its predictor
-        and stops at genuine divergence. Blindly
+        the content-verified boundary walk, which uses the certified pairs'
+        full observed timestamp correspondence as its predictor and stops at
+        genuine divergence.  Blindly
         extrapolating the line to the video edges would pair unrelated content
         across divergent intros/outros and is non-deterministic across ffmpeg
         builds, so it is deliberately avoided.
@@ -1296,7 +1302,7 @@ class PairMatcher:
         frame_slope: float,
     ) -> tuple[
         list[tuple[int, int]],
-        GlobalLinearFit | None,
+        GlobalLinearFit | str,
         matching_analysis.GlobalLinearDiscontinuityReport,
     ]:
         """Resolve suspected content discontinuities with local scene evidence."""
@@ -1309,24 +1315,23 @@ class PairMatcher:
             refined_pairs,
             frame_slope=frame_slope,
         )
-        refined_fit = self.detect_global_linear(
-            refined_pairs, self.lhs.all_frames, self.rhs.all_frames,
-        )
+        refined_fit = self._fit_global_linear(refined_pairs)
         report = self._classify_discontinuities(
             refined_pairs,
-            refined_fit.slope if refined_fit is not None else frame_slope,
+            refined_fit.slope if isinstance(refined_fit, GlobalLinearFit) else frame_slope,
         )
 
         if not report.content and not report.timing:
-            if refined_fit is not None:
+            if isinstance(refined_fit, GlobalLinearFit):
                 self.logger.info(
                     "Local scene refinement resolved all suspected content discontinuities."
                 )
             else:
                 self.logger.info(
                     "Local scene refinement found no confirmed content discontinuity, "
-                    "but the final observations do not support one global linear relation; "
-                    "using the generic mapping path."
+                    "but the final observations do not support one global linear "
+                    "relation: %s.",
+                    refined_fit,
                 )
         return refined_pairs, refined_fit, report
 
@@ -1617,53 +1622,6 @@ class PairMatcher:
             "the candidate %s frame relation is unsafe for audio execution.", relation.value,
         )
         return debug_path
-
-    def _extend_boundaries(
-        self,
-        matching_pairs: list[tuple[int, int]],
-        global_linear_fit: GlobalLinearFit | None,
-        lhs_scene_ranges: list[tuple[int, int]],
-        rhs_scene_ranges: list[tuple[int, int]],
-        debug: DebugRoutines,
-    ) -> list[tuple[int, int]]:
-        """Move the mapping's first and last pairs toward the video edges."""
-        if global_linear_fit is not None:
-            # Use the certified pairs' observed span to predict shared content,
-            # extend each boundary toward the video edge, and keep the
-            # extension only where the predicted pair is content-verified (same
-            # frame, or both low-entropy black).  A genuinely different intro/outro
-            # fails verification and the boundary stays at the outermost real
-            # match — the line is never blindly projected across divergent
-            # content. No later timestamp edge-snap may bypass verification.
-            matching_pairs = self.boundary_search.extrapolate_and_verify_global_linear(
-                matching_pairs,
-            )
-            debug.dump_matches(matching_pairs, "after verified global-linear extrapolation")
-            return matching_pairs
-
-        # No global relation — fall back to the content/entropy-aware
-        # iterative boundary search.
-        matching_pairs = self._extract_and_refine_boundaries(
-            matching_pairs, lhs_scene_ranges, rhs_scene_ranges, debug,
-        )
-        # The refined pairs can reveal a linear relation the sparse
-        # initial matching could not certify.  A mapping that now passes
-        # the full global-linear detection earns the same verified
-        # boundary extension as a detected global-linear one: the fitted
-        # line predicts the edge pairs, and every extension is
-        # content-verified before being kept.  This must run before the
-        # edge snap: snapped pairs are artificial timestamps with no
-        # normalized frames behind them, while the fit and the
-        # verification may only ever see real matched pairs.
-        generic_fit = self.detect_global_linear(
-            matching_pairs, self.lhs.all_frames, self.rhs.all_frames,
-        )
-        if generic_fit is not None:
-            matching_pairs = self.boundary_search.extrapolate_and_verify_global_linear(
-                matching_pairs,
-            )
-            debug.dump_matches(matching_pairs, "after verified linear extrapolation")
-        return self.boundary_search.snap_to_edges(matching_pairs)
 
     def _extract_and_refine_boundaries(
         self,

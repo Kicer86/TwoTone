@@ -57,7 +57,8 @@ def validate_mapping(
     *consumer* names the track type being aligned (``"audio"`` or
     ``"subtitle"``) in the error.  A temporary frame offset that returns at
     the next matched anchor is accepted up to *max_temporary_frame_offset*
-    frames; every other content discontinuity is refused.
+    frames; every other content discontinuity is refused, as is a mapping
+    whose pairs support no relation.
     """
     lhs_label, rhs_label = f"#{lhs_id}", f"#{rhs_id}"
     speed_ratio = playback_speed_ratio(matching.mapping)
@@ -132,6 +133,17 @@ def validate_mapping(
     if not matching.mapping:
         raise matching_failure_error(
             f"Cannot align {consumer}: no shared video timeline mapping was found.",
+            lhs_id=lhs_id,
+            rhs_id=rhs_id,
+            context_label=context_label,
+            logger=logger,
+        )
+
+    if matching.relation is MappingRelation.UNRESOLVED:
+        raise matching_failure_error(
+            f"Cannot align {consumer}: the matched video content does not support one "
+            f"time offset with a constant playback speed ({matching.unresolved_reason}). "
+            "Internal content edits and variable playback speed are not supported.",
             lhs_id=lhs_id,
             rhs_id=rhs_id,
             context_label=context_label,

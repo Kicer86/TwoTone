@@ -84,7 +84,7 @@ class AudioStrategyPlanTest(unittest.TestCase):
         plan = audio_strategy.plan_audio(
             _matching(
                 mapping,
-                MappingRelation.GENERIC,
+                MappingRelation.UNRESOLVED,
                 lhs_frames={0: {}, 63292: {}},
                 fps=25.0,
             ),
@@ -101,7 +101,7 @@ class AudioStrategyPlanTest(unittest.TestCase):
         mapping = [(0, 0), (30000, 30100), (30040, 30100), (60000, 60900)]
 
         plan = audio_strategy.plan_audio(
-            _matching(mapping, MappingRelation.GENERIC, lhs_frames={0: {}, 60000: {}}),
+            _matching(mapping, MappingRelation.UNRESOLVED, lhs_frames={0: {}, 60000: {}}),
             tempo_ratio=None,
             stream_bias_ms=0,
         )
@@ -328,7 +328,7 @@ class AudioStrategyDecisionTest(MeltComponentFactories, unittest.TestCase):
             mapping=refined_pairs,
             lhs_all_frames={},
             rhs_all_frames={},
-            relation=MappingRelation.GENERIC,
+            relation=MappingRelation.UNRESOLVED,
             lhs_fps=25.0,
             rhs_fps=25.0,
         )

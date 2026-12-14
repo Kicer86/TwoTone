@@ -459,7 +459,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
 
     @parameterized.expand([
         ("global", MappingRelation.GLOBAL_LINEAR),
-        ("generic", MappingRelation.GENERIC),
+        ("unresolved", MappingRelation.UNRESOLVED),
     ])
     def test_align_source_rejects_unsupported_pts_step(self, _case, relation):
         aligner = self._make_source_aligner()
@@ -706,7 +706,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
             mapping=mapping,
             lhs_all_frames={},
             rhs_all_frames={},
-            relation=MappingRelation.GENERIC,
+            relation=MappingRelation.UNRESOLVED,
             lhs_fps=24.0,
             rhs_fps=24.0,
         )
