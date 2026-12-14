@@ -13,7 +13,6 @@ MAX_RELATIVE_RATIO_ERROR = 0.05
 MAX_GAP_TIME_DEFICIT_MS = 2000
 MAX_GAP_TIME_DEFICIT_RATIO = 0.02
 MAX_GLOBAL_LINEAR_STEP_ERROR_FRAMES = 2.0
-MAX_LINEAR_RESIDUAL_MS = 1000
 
 
 class Discontinuity(NamedTuple):
@@ -351,28 +350,6 @@ def find_global_linear_content_discontinuities(
         return report.content
     gaps = {gap[:4]: gap for gap in (*report.frame_steps, *report.content, *report.timing)}
     return sorted(gaps.values())
-
-
-def linear_mapping_slope(pairs: list[tuple[int, int]]) -> float | None:
-    """Return the endpoint slope when every pair lies close to that line."""
-    if len(pairs) < 2:
-        return None
-
-    first_lhs, first_rhs = pairs[0]
-    last_lhs, last_rhs = pairs[-1]
-    lhs_span = last_lhs - first_lhs
-    if lhs_span <= 0:
-        return None
-
-    slope = (last_rhs - first_rhs) / lhs_span
-    if slope <= 0:
-        return None
-
-    for lhs_time, rhs_time in pairs[1:-1]:
-        predicted_rhs = first_rhs + (lhs_time - first_lhs) * slope
-        if abs(predicted_rhs - rhs_time) > MAX_LINEAR_RESIDUAL_MS:
-            return None
-    return slope
 
 
 def coverage_summary(

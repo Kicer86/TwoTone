@@ -659,7 +659,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
         source_video = VideoStreamRef("/tmp/source.mkv", 0, 0, None)
         source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
         plan = audio_strategy.AudioPlan(
-            AudioStrategy.SUBSEGMENT,
+            AudioStrategy.GLOBAL_TIME_SCALE,
             [(0, 0), (30000, 30100), (60000, 60900)],
         )
 
@@ -681,76 +681,10 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
                 fill_gaps_from_base=False,
             )
 
-        self.assertEqual(request.strategy, AudioStrategy.SUBSEGMENT)
-        self.assertEqual(request.segment_count, audio_strategy.SUBSEGMENT_COUNT)
+        self.assertEqual(request.strategy, AudioStrategy.GLOBAL_TIME_SCALE)
         self.assertEqual(request.unscaled_shift_ms, 0)
         self.assertEqual(request.mapping, tuple(plan.mapping))
         self.assertEqual(request.target_interval, TimelineInterval(0, 60000))
-
-    def test_subsegment_audio_patch_preserves_selected_stream_identity(self):
-        aligner = self._make_source_aligner()
-        base_video = VideoStreamRef("/tmp/base.mkv", 0, 0, None)
-        base_audio = AudioStreamRef("/tmp/base.mkv", 3, 3, "eng")
-        source_video = VideoStreamRef("/tmp/source.mkv", 0, 0, None)
-        source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
-        mapping = [(0, 0), (60000, 60000)]
-        group = AlignmentGroup(
-            file_ids={base_video.path: 1, source_audio.path: 2},
-            base_video=base_video,
-            base_audio=base_audio,
-            base_duration_ms=60000,
-            base_audio_end_ms=60000,
-            files_details=_video_details(source_video.path),
-        )
-        group.aligned_sources[source_audio.path] = SegmentsMappingResult(
-            mapping=mapping,
-            lhs_all_frames={},
-            rhs_all_frames={},
-            relation=MappingRelation.UNRESOLVED,
-            lhs_fps=24.0,
-            rhs_fps=24.0,
-        )
-
-        def fake_request(
-            _wd,
-            received_base_video,
-            received_source_video,
-            received_source_audio,
-            received_base_audio,
-            output_path,
-            plan,
-            _base_duration,
-            **_kwargs,
-        ):
-            self.assertEqual(plan.strategy, AudioStrategy.SUBSEGMENT)
-            self.assertEqual(received_base_video, base_video)
-            self.assertEqual(received_source_video, source_video)
-            self.assertEqual(received_source_audio, source_audio)
-            self.assertEqual(received_base_audio, base_audio)
-            return Mock(source_audio=received_source_audio, output_path=output_path)
-
-        def fake_execute(request):
-            return AudioPatchResult(
-                AudioStreamRef(request.output_path, 0, 0, request.source_audio.language),
-                125,
-                59875,
-                "subsegment-atempo (1 segments)",
-            )
-
-        with patch.object(
-                 aligner,
-                 "_plan_audio",
-                 return_value=audio_strategy.AudioPlan(AudioStrategy.SUBSEGMENT, mapping),
-             ), \
-             patch.object(aligner, "_create_audio_patch_request", side_effect=fake_request), \
-             patch.object(aligner.audio_patcher, "execute", side_effect=fake_execute):
-            patched = aligner.patch_audio(group, source_audio)
-
-        self.assertEqual(patched.stream.mkvmerge_track_id, 0)
-        self.assertEqual(patched.stream.ffprobe_stream_index, 0)
-        self.assertEqual(patched.stream.language, "pol")
-        self.assertEqual(patched.timeline_start_ms, 125)
-        self.assertEqual(patched.duration_ms, 59875)
 
     @staticmethod
     def _execute_global_time_scale(
