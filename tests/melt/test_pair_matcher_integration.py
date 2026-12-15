@@ -352,40 +352,29 @@ class PairMatcherIntegrationTest(MeltTestBase):
         # A real movie body has several cuts — this is not a degenerate match.
         self.assertGreaterEqual(len(body_grass), 5)
 
-    def test_pair_matcher_precision(self):
-        """Multi-scene sample (82.6s) vs VHS degraded version (78.7s, 1.05x speed, crop, blur)."""
+    def test_pair_matcher_refuses_too_few_scene_anchors(self):
+        """Multi-scene sample (82.6s) vs VHS degraded version (78.7s, 1.05x speed, crop, blur).
+
+        The sample splices five long shots, so the calibrated scene threshold
+        finds too few cuts to pin one line through the matched pairs.  No
+        relation is certified, and melt refuses instead of aligning to an
+        unproven one.
+        """
         file1 = add_to_test_dir(self.wd.path, self.sample_video_file)
         file2 = add_to_test_dir(self.wd.path, self.sample_vhs_video_file)
 
         interruption = generic_utils.InterruptibleProcess()
         pair_matcher = self._make_pair_matcher(interruption, file1, file2, logging.getLogger("PM"))
-        # Keep boundary-search decisions available for platform-specific failures,
+        # Keep matching decisions available for platform-specific failures,
         # without printing the full trace for successful runs.
         with self.assertLogs("PM", level="DEBUG") as trace:
-            mappings = pair_matcher.create_segments_mapping().mapping
+            result = pair_matcher.create_segments_mapping()
         diagnostics = "\n".join(trace.output)
 
-        # At least 6 pairs across the 82s video
-        self.assertGreaterEqual(len(mappings), 6, diagnostics)
-        # Edge: first pair snapped to (0, 0)
-        self.assertEqual(mappings[0], (0, 0), diagnostics)
-        # Edge: last pair near video duration
-        self.assertAlmostEqual(mappings[-1][0], 82582, delta=500)
-        self.assertAlmostEqual(mappings[-1][1], 78700, delta=500)
-        # Monotonicity
-        for i in range(1, len(mappings)):
-            self.assertGreaterEqual(mappings[i][0], mappings[i-1][0])
-            self.assertGreaterEqual(mappings[i][1], mappings[i-1][1])
-
-        # Both edges snapped to video boundaries. Full coverage.
-        coverage = matching_analysis.coverage_summary(
-            mappings,
-            video_utils.get_video_duration(file1),
-            video_utils.get_video_duration(file2),
-            lhs_fps=pair_matcher.lhs.fps,
-            rhs_fps=pair_matcher.rhs.fps,
-        )
-        self.assertTrue(coverage["full_coverage"])
+        self.assertEqual(result.relation, MappingRelation.UNRESOLVED, diagnostics)
+        self.assertRegex(result.unresolved_reason, r"^only [0-3] matched pair\(s\)", diagnostics)
+        with self.assertRaisesRegex(RuntimeError, "does not support one time offset"):
+            _validate(result)
 
     def test_pair_matcher_black_intro_same_length(self):
         """Both files have the same length black intro — boundary should extend through it."""

@@ -200,8 +200,9 @@ class MeltIntegrationTest(MeltTestBase):
         self.assertEqual(len(output_file_hash), 0)
 
     def test_allow_video_timeline_mismatch(self):
-        file1 = add_to_test_dir(self.wd.path, str(self.sample_video_file))
-        file2 = add_to_test_dir(self.wd.path, str(self.sample_vhs_video_file))
+        source, degraded = self.edge_fixtures["black_intro_same"]
+        file1 = add_to_test_dir(self.wd.path, source)
+        file2 = add_to_test_dir(self.wd.path, degraded)
 
         interruption = generic_utils.InterruptibleProcess()
         duplicates = StaticSource(interruption)
@@ -385,8 +386,9 @@ class MeltIntegrationTest(MeltTestBase):
 
 
     def test_same_multiscene_video_duplicate_detection(self):
-        file1 = add_to_test_dir(self.wd.path, self.sample_video_file)
-        file2 = add_to_test_dir(self.wd.path, self.sample_vhs_video_file)
+        source, degraded = self.edge_fixtures["black_intro_same"]
+        file1 = add_to_test_dir(self.wd.path, source)
+        file2 = add_to_test_dir(self.wd.path, degraded)
 
         files = [file1, file2]
 
@@ -420,8 +422,8 @@ class MeltIntegrationTest(MeltTestBase):
 
         output_file_data = video_utils.get_video_data(output_file)
         self.assertEqual(len(output_file_data["video"]), 1)
-        self.assertEqual(output_file_data["video"][0]["height"], 1080)
-        self.assertEqual(output_file_data["video"][0]["width"], 1920)
+        self.assertEqual(output_file_data["video"][0]["height"], 720)
+        self.assertEqual(output_file_data["video"][0]["width"], 1280)
 
         self.assertEqual(len(output_file_data["audio"]), 2)
         self.assertEqual(output_file_data["audio"][0]["language"], "eng")
