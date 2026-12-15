@@ -6,6 +6,8 @@ from collections.abc import Callable
 from typing import cast
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from twotone.tools.melt import debug_routines, frame_comparison, mapping_validation, matching_analysis
 from twotone.tools.melt.boundary_search import BoundarySearch
 from twotone.tools.melt.melt_common import FrameSpan
@@ -99,6 +101,24 @@ class PairMatcherUnitTest(unittest.TestCase):
             generic_utils.InterruptibleProcess(), logging.getLogger("test.FrameComparison"), lhs, rhs,
         )
         return BoundarySearch(logging.getLogger("test.BoundarySearch"), lhs, rhs, comparison)
+
+    def test_reject_outliers_does_not_depend_on_global_random_state(self):
+        matcher = self._make_pair_matcher()
+        pairs = (
+            [(timestamp, timestamp) for timestamp in range(0, 60_000, 10_000)]
+            + [(timestamp, timestamp + 10_000) for timestamp in range(0, 60_000, 10_000)]
+        )
+
+        random_state = np.random.get_state()
+        try:
+            np.random.seed(0)
+            first_result = matcher._reject_outliers(pairs)
+            np.random.seed(1)
+            second_result = matcher._reject_outliers(pairs)
+        finally:
+            np.random.set_state(random_state)
+
+        self.assertEqual(first_result, second_result)
 
     def test_constructor_reuses_shared_probe_metadata(self):
         pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=24.0)

@@ -901,7 +901,7 @@ class PairMatcher:
         lhs_vals, rhs_vals = zip(*pairs)
         lhs_array = np.array(lhs_vals).reshape(-1, 1)
         rhs_array = np.array(rhs_vals)
-        model = RANSACRegressor(LinearRegression(), residual_threshold=5000)
+        model = RANSACRegressor(LinearRegression(), residual_threshold=5000, random_state=0)
         model.fit(lhs_array, rhs_array)
         inliers = model.inlier_mask_
         return [p for p, keep in zip(pairs, inliers) if keep]
