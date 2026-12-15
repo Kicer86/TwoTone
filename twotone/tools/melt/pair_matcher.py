@@ -970,8 +970,16 @@ class PairMatcher:
         existing gap detector nominates candidates; sequence verification must
         support the neighbours' line and contradict the candidate on both sides.
         Without that evidence the pair, and its suspicious gaps, survive.
+        Matches reversing the order of another match are disproved by that
+        order alone and are dropped first.
         """
-        result = sorted(pairs)
+        result, crossing = matching_analysis.drop_crossing_pairs(pairs)
+        for lhs_ts, rhs_ts in crossing:
+            self.logger.warning(
+                "Dropping order-reversing pair %s ↔ %s",
+                generic_utils.ms_to_time(lhs_ts),
+                generic_utils.ms_to_time(rhs_ts),
+            )
         while True:
             if frame_slope is not None:
                 gaps = matching_analysis.find_global_linear_content_discontinuities(

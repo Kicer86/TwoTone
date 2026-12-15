@@ -152,6 +152,42 @@ def calculate_ratio(pairs: list[tuple[int, int]]) -> float:
     return float(np.median(ratios))
 
 
+def drop_crossing_pairs(
+    pairs: list[tuple[int, int]],
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Split *pairs* into an order-preserving mapping and the dropped matches.
+
+    Shared content keeps its order in both videos, and neither a cut nor an
+    insertion reverses it, so two matches whose order differs between the
+    timelines cannot both be true.  Of each such pair the match farther from
+    the line through all matches (median step ratio, median offset) is
+    dropped.
+    """
+    result = sorted(pairs)
+    dropped: list[tuple[int, int]] = []
+    if len(result) < 2:
+        return result, dropped
+
+    ratio = calculate_ratio(result)
+    if not np.isfinite(ratio) or ratio <= 0:
+        return result, dropped
+    intercept = float(np.median([rhs - lhs / ratio for lhs, rhs in result]))
+
+    def residual(pair: tuple[int, int]) -> float:
+        return abs(pair[1] - (pair[0] / ratio + intercept))
+
+    index = 0
+    while index + 1 < len(result):
+        first, second = result[index], result[index + 1]
+        if second[0] > first[0] and second[1] > first[1]:
+            index += 1
+            continue
+        drop_index = index if residual(first) > residual(second) else index + 1
+        dropped.append(result.pop(drop_index))
+        index = max(0, index - 1)
+    return result, dropped
+
+
 def timeline_frame_ids(frames: FramesInfo, fps: float) -> dict[int, int]:
     """Map timestamps to decode ordinals augmented with empty timeline slots.
 

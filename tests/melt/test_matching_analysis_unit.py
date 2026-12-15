@@ -133,6 +133,41 @@ class MatchingAnalysisUnitTest(unittest.TestCase):
             min_span_frames=250,
         )
 
+    def test_crossing_pairs_drop_the_match_off_the_line(self):
+        # Pairs matched in sea-wave footage sped up 1.05x: the match at
+        # 47303 ms lands after the next match's source time.
+        pairs = [
+            (44503, 42377), (44543, 42415), (45303, 43170), (47183, 44943),
+            (47303, 45547), (47423, 45094), (48183, 45925), (49423, 47094),
+            (53783, 51245), (68303, 65057),
+        ]
+
+        kept, dropped = matching_analysis.drop_crossing_pairs(pairs)
+
+        self.assertEqual(dropped, [(47303, 45547)])
+        self.assertEqual(kept, [pair for pair in pairs if pair != (47303, 45547)])
+
+    def test_crossing_pairs_can_drop_the_earlier_match(self):
+        pairs = [(0, 0), (1000, 1000), (2000, 2600), (2100, 2100), (3000, 3000), (4000, 4000)]
+
+        kept, dropped = matching_analysis.drop_crossing_pairs(pairs)
+
+        self.assertEqual(dropped, [(2000, 2600)])
+        self.assertEqual(kept, [(0, 0), (1000, 1000), (2100, 2100), (3000, 3000), (4000, 4000)])
+
+    def test_crossing_pairs_drop_a_repeated_source_time(self):
+        pairs = [(0, 0), (1000, 1000), (1100, 1000), (2000, 2000), (3000, 3000)]
+
+        kept, dropped = matching_analysis.drop_crossing_pairs(pairs)
+
+        self.assertEqual(dropped, [(1100, 1000)])
+        self.assertEqual(len(kept), 4)
+
+    def test_order_preserving_pairs_are_kept(self):
+        pairs = [(0, 100), (1000, 1050), (2000, 2300), (3000, 3000)]
+
+        self.assertEqual(matching_analysis.drop_crossing_pairs(pairs), (pairs, []))
+
     def test_linear_drift_fits_a_constant_pal_speedup(self):
         lhs = list(range(0, 50000, 1000))
         slope, intercept = self._fit_linear_drift(lhs, [x * 0.95904 + 300 for x in lhs])
