@@ -359,12 +359,16 @@ class PairMatcherIntegrationTest(MeltTestBase):
 
         interruption = generic_utils.InterruptibleProcess()
         pair_matcher = self._make_pair_matcher(interruption, file1, file2, logging.getLogger("PM"))
-        mappings = pair_matcher.create_segments_mapping().mapping
+        # Keep boundary-search decisions available for platform-specific failures,
+        # without printing the full trace for successful runs.
+        with self.assertLogs("PM", level="DEBUG") as trace:
+            mappings = pair_matcher.create_segments_mapping().mapping
+        diagnostics = "\n".join(trace.output)
 
         # At least 6 pairs across the 82s video
-        self.assertGreaterEqual(len(mappings), 6)
+        self.assertGreaterEqual(len(mappings), 6, diagnostics)
         # Edge: first pair snapped to (0, 0)
-        self.assertEqual(mappings[0], (0, 0))
+        self.assertEqual(mappings[0], (0, 0), diagnostics)
         # Edge: last pair near video duration
         self.assertAlmostEqual(mappings[-1][0], 82582, delta=500)
         self.assertAlmostEqual(mappings[-1][1], 78700, delta=500)
