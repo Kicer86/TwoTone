@@ -22,6 +22,26 @@ DEFAULT_MAX_TEMPORARY_FRAME_OFFSET = 2.0
 MAX_PLAYBACK_SPEED_DELTA = 0.30
 
 
+def matching_failure_error(
+    message: str,
+    *,
+    lhs_id: int,
+    rhs_id: int,
+    context_label: str | None,
+    logger: logging.Logger,
+) -> RuntimeError:
+    """Build and log a self-contained user-facing matching failure."""
+    pair_label = f"base file #{lhs_id} ↔ source file #{rhs_id}"
+    failure_context = (
+        f"{context_label}: {pair_label}"
+        if context_label is not None
+        else pair_label
+    )
+    error = RuntimeError(f"Content matching failed for {failure_context}. {message}")
+    logger.error("%s", error)
+    return error
+
+
 def validate_mapping(
     matching: SegmentsMappingResult,
     *,
@@ -30,6 +50,7 @@ def validate_mapping(
     rhs_id: int,
     max_temporary_frame_offset: float,
     logger: logging.Logger,
+    context_label: str | None = None,
 ) -> None:
     """Raise ``RuntimeError`` unless *matching* is safe to align *consumer*.
 
@@ -41,10 +62,14 @@ def validate_mapping(
     lhs_label, rhs_label = f"#{lhs_id}", f"#{rhs_id}"
     speed_ratio = playback_speed_ratio(matching.mapping)
     if speed_ratio is not None and abs(speed_ratio - 1.0) > MAX_PLAYBACK_SPEED_DELTA:
-        raise RuntimeError(
+        raise matching_failure_error(
             f"Cannot align {consumer}: the matched video content of {rhs_label} plays "
             f"at {speed_ratio:.3f}x the speed of {lhs_label}, beyond the plausible "
-            f"±{MAX_PLAYBACK_SPEED_DELTA:.0%}; the videos were most likely matched incorrectly."
+            f"±{MAX_PLAYBACK_SPEED_DELTA:.0%}; the videos were most likely matched incorrectly.",
+            lhs_id=lhs_id,
+            rhs_id=rhs_id,
+            context_label=context_label,
+            logger=logger,
         )
 
     unresolved = _without_accepted_temporary_offsets(
@@ -59,9 +84,10 @@ def validate_mapping(
             matching,
             unresolved,
             max_temporary_frame_offset,
-            lhs_label=lhs_label,
-            rhs_label=rhs_label,
+            lhs_id=lhs_id,
+            rhs_id=rhs_id,
             logger=logger,
+            context_label=context_label,
         )
 
     if matching.timing_discontinuities:
@@ -73,9 +99,13 @@ def validate_mapping(
             rhs_id=rhs_id,
             debug_path=matching.timing_discontinuity_debug_path,
         )
-        raise RuntimeError(
+        raise matching_failure_error(
             f"Unsupported {consumer} timeline discontinuity: the matched PTS mapping "
-            "has a PTS step despite continuous decoded video"
+            "has a PTS step despite continuous decoded video",
+            lhs_id=lhs_id,
+            rhs_id=rhs_id,
+            context_label=context_label,
+            logger=logger,
         )
 
     if matching.generic_content_discontinuities:
@@ -89,15 +119,23 @@ def validate_mapping(
                 matching.relation is MappingRelation.GLOBAL_LINEAR
             ),
         )
-        raise RuntimeError(
+        raise matching_failure_error(
             "Unresolved suspected content discontinuities: insufficient evidence to rule out "
             "holes in the scene sequence (e.g. commercial-break cuts) — patching "
-            f"{consumer} across such discontinuities is not supported yet"
+            f"{consumer} across such discontinuities is not supported yet",
+            lhs_id=lhs_id,
+            rhs_id=rhs_id,
+            context_label=context_label,
+            logger=logger,
         )
 
     if not matching.mapping:
-        raise RuntimeError(
-            f"Cannot align {consumer}: no shared video timeline mapping was found."
+        raise matching_failure_error(
+            f"Cannot align {consumer}: no shared video timeline mapping was found.",
+            lhs_id=lhs_id,
+            rhs_id=rhs_id,
+            context_label=context_label,
+            logger=logger,
         )
 
 
@@ -164,11 +202,14 @@ def _refuse_content_discontinuities(
     discontinuities: list[Discontinuity],
     max_temporary_frame_offset: float,
     *,
-    lhs_label: str,
-    rhs_label: str,
+    lhs_id: int,
+    rhs_id: int,
     logger: logging.Logger,
+    context_label: str | None,
 ) -> None:
     """Dump and log the unresolved regions, then raise the user-facing error."""
+    lhs_label = f"base file #{lhs_id}"
+    rhs_label = f"source file #{rhs_id}"
     groups = matching_analysis.group_content_discontinuities(discontinuities)
     suggested_temporary_offsets: list[int] = []
     for group in groups:
@@ -182,7 +223,7 @@ def _refuse_content_discontinuities(
         if matching.dump_content_discontinuities is not None
         else None
     )
-    raise RuntimeError(debug_routines.unresolved_content_discontinuities_error(
+    error = debug_routines.unresolved_content_discontinuities_error(
         logger,
         groups,
         matching.lhs_all_frames,
@@ -193,4 +234,11 @@ def _refuse_content_discontinuities(
         compensation_tolerance_frames=matching_analysis.MAX_GLOBAL_LINEAR_STEP_ERROR_FRAMES,
         suggested_temporary_offsets=suggested_temporary_offsets,
         debug_path=debug_path,
-    ))
+    )
+    raise matching_failure_error(
+        error,
+        lhs_id=lhs_id,
+        rhs_id=rhs_id,
+        context_label=context_label,
+        logger=logger,
+    )

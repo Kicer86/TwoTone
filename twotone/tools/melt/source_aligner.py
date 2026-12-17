@@ -54,6 +54,7 @@ class AlignmentGroup:
     base_audio_end_ms: int | None = None
     files_details: Mapping[str, Any] = field(default_factory=dict)
     alignment_paths: frozenset[str] = frozenset()
+    context_label: str | None = None
     # Validated PairMatcher mappings by source path, filled before any track
     # is aligned.
     aligned_sources: dict[str, SegmentsMappingResult] = field(default_factory=dict)
@@ -222,7 +223,16 @@ class SourceAligner:
         # directory, so the verdict is reached while that directory exists.
         with self.workspace.scoped_dir("matching") as mwd:
             with generic_utils.TqdmBouncingBar(desc="Matching", **generic_utils.get_tqdm_defaults()):
-                matching = self._pair_match(group, mwd, source_path)
+                try:
+                    matching = self._pair_match(group, mwd, source_path)
+                except RuntimeError as error:
+                    raise mapping_validation.matching_failure_error(
+                        str(error),
+                        lhs_id=file_ids[base_path],
+                        rhs_id=file_ids[source_path],
+                        context_label=group.context_label,
+                        logger=self.logger,
+                    ) from error
 
             if matching.mapping:
                 source_duration_ms = video_track_duration_ms(
@@ -249,6 +259,7 @@ class SourceAligner:
                 rhs_id=file_ids[source_path],
                 max_temporary_frame_offset=self.max_temporary_frame_offset,
                 logger=self.logger,
+                context_label=group.context_label,
             )
         group.aligned_sources[source_path] = matching
 
@@ -262,11 +273,16 @@ class SourceAligner:
         video_path_base = group.base_video.path
         lhs_id = group.file_ids[video_path_base]
         rhs_id = group.file_ids[source_path]
-        self.logger.info("Matching video content: #%d - #%d", lhs_id, rhs_id)
+        self.logger.info(
+            "Matching video content: source file #%d -> base file #%d",
+            rhs_id,
+            lhs_id,
+        )
         matcher = PairMatcher(
             self.interruption, mwd, video_path_base, source_path,
             self.logger.getChild("PairMatcher"),
-            lhs_label=f"#{lhs_id}", rhs_label=f"#{rhs_id}",
+            lhs_label=f"base file #{lhs_id}",
+            rhs_label=f"source file #{rhs_id}",
             cache=self.cache,
             media_analysis_session=self.media_analysis,
         )

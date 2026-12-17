@@ -6,6 +6,8 @@ from collections.abc import Callable
 from typing import cast
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from twotone.tools.melt import debug_routines, frame_comparison, mapping_validation, matching_analysis
 from twotone.tools.melt.boundary_search import BoundarySearch
 from twotone.tools.melt.melt_common import FrameSpan
@@ -99,6 +101,24 @@ class PairMatcherUnitTest(unittest.TestCase):
             generic_utils.InterruptibleProcess(), logging.getLogger("test.FrameComparison"), lhs, rhs,
         )
         return BoundarySearch(logging.getLogger("test.BoundarySearch"), lhs, rhs, comparison)
+
+    def test_reject_outliers_does_not_depend_on_global_random_state(self):
+        matcher = self._make_pair_matcher()
+        pairs = (
+            [(timestamp, timestamp) for timestamp in range(0, 60_000, 10_000)]
+            + [(timestamp, timestamp + 10_000) for timestamp in range(0, 60_000, 10_000)]
+        )
+
+        random_state = np.random.get_state()
+        try:
+            np.random.seed(0)
+            first_result = matcher._reject_outliers(pairs)
+            np.random.seed(1)
+            second_result = matcher._reject_outliers(pairs)
+        finally:
+            np.random.set_state(random_state)
+
+        self.assertEqual(first_result, second_result)
 
     def test_constructor_reuses_shared_probe_metadata(self):
         pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=24.0)
@@ -2531,6 +2551,18 @@ class PairMatcherUnitTest(unittest.TestCase):
         pm.cache.load_scene_frames.assert_called_once()
         pm.cache.save_scene_frames.assert_not_called()
 
+    def test_scene_extraction_does_not_log_selected_frame_counts_as_progress(self):
+        pm = self._make_pm_with_frames([0, 40, 80], [0, 40, 80])
+
+        with patch.object(pm, "_extract_scene_frames_for"), \
+             self.assertLogs(pm.logger, level="DEBUG") as captured:
+            pm._extract_scene_frames([40], [40])
+
+        self.assertFalse(any(
+            "Selective extraction" in line
+            for line in captured.output
+        ))
+
     def test_scene_normalization_preserves_existing_frames_and_only_adds_missing(self):
         pm = self._make_pm_with_frames([0, 40, 80], [0])
         pm.lhs.all_frames[80]["path"] = None
@@ -2774,7 +2806,9 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch.object(pm, '_extract_scene_frames') as extract, \
              patch.object(pm, '_normalize_extracted') as normalize, \
              patch.object(pm, '_make_pairs') as match, \
+             patch('twotone.tools.melt.pair_matcher.tqdm') as tqdm, \
              self.assertLogs(pm.logger, level='DEBUG') as logs:
+            progress = tqdm.return_value.__enter__.return_value
             pm.lhs.normalized_frames = dict(pm.lhs.all_frames)
             pm.rhs.normalized_frames = dict(pm.rhs.all_frames)
             refined = pm._refine_global_linear_discontinuities(
@@ -2796,6 +2830,17 @@ class PairMatcherUnitTest(unittest.TestCase):
         match.assert_not_called()
         extract.assert_not_called()
         normalize.assert_not_called()
+        tqdm.assert_called_once_with(
+            total=None,
+            desc="Refining suspicious regions: #1 ↔ #2",
+            unit="region",
+            **generic_utils.get_tqdm_defaults(),
+        )
+        progress.update.assert_called_once_with(1)
+        progress.set_postfix.assert_called_once_with(
+            {"pending": 0, "new matches": 0},
+            refresh=False,
+        )
         self.assertEqual(
             [call.args[0] for call in select.call_args_list],
             [pm.lhs.path, pm.rhs.path],

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterable
+from dataclasses import replace
 from importlib import metadata
 
 from overrides import override
@@ -239,8 +240,37 @@ def _prepare_media_analysis_for_perform(
     if requests and "ffmpeg" not in required_tools:
         process_utils.ensure_tools_exist(["ffmpeg"], logger)
 
-    for request in requests:
-        context.media_analysis.fulfill(request, raise_on_error=True)
+    matching_features = media_analysis.MediaAnalysisFeature.MATCHING
+    timeline_stage = bool(requests) and all(
+        request.features == matching_features
+        for request in requests
+    )
+    stage_name = "timeline data" if timeline_stage else "media data"
+    stage_title = stage_name.capitalize()
+    file_word = "file" if len(requests) == 1 else "files"
+    if requests:
+        logger.info(
+            "Preparing %s for %d %s.",
+            stage_name,
+            len(requests),
+            file_word,
+        )
+
+    for request_index, request in enumerate(requests, start=1):
+        progress_label = f"file {request_index}/{len(requests)} — {request.label}"
+        logger.info("Preparing %s: %s", stage_name, progress_label)
+        context.media_analysis.fulfill(
+            replace(request, label=progress_label),
+            raise_on_error=True,
+        )
+
+    if requests:
+        logger.info(
+            "%s ready: %d %s prepared.",
+            stage_title,
+            len(requests),
+            file_word,
+        )
 
 
 def _warn_before_deleting_inputs(destructive: bool, logger: logging.Logger) -> None:

@@ -38,6 +38,22 @@ class MeltPlanMediaAnalysisTest(unittest.TestCase):
         self.assertEqual(tuple(MeltTool().media_analysis_requests(plan)), (included,))
 
 
+class MeltPlanRenderTest(unittest.TestCase):
+    def test_reports_when_no_input_groups_can_be_melted(self):
+        plan = MeltPlan(
+            items=(MeltTitlePlan(title="Series"),),
+            output_dir="/output",
+        )
+        logger = logging.getLogger("MeltPlanRenderTest")
+
+        with self.assertLogs(logger, level="INFO") as logged:
+            plan.render(logger)
+
+        self.assertEqual(logged.output, [
+            "INFO:MeltPlanRenderTest:No suitable input groups found for melting.",
+        ])
+
+
 class MeltPlanInputValidationTest(unittest.TestCase):
     def test_validates_only_selected_audio_and_video_streams(self):
         first_audio_track_id = 2
@@ -155,15 +171,15 @@ class MeltPlanInputValidationTest(unittest.TestCase):
         self.assertEqual(plan.input_validation_targets(), (
             input_validation.InputValidationTarget(
                 "/media/a.mkv",
-                "#1 (Movie, candidate #1)",
+                "#1 (Movie, episode #1)",
             ),
             input_validation.InputValidationTarget(
                 "/media/b.mkv",
-                "#2 (Movie, candidate #1)",
+                "#2 (Movie, episode #1)",
             ),
             input_validation.InputValidationTarget(
                 "/media/c.mkv",
-                "#1 (Movie, candidate #2)",
+                "#1 (Movie, episode #2)",
             ),
             input_validation.InputValidationTarget("/media/d.mkv", "#1 (Other)"),
         ))

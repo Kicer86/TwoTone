@@ -65,6 +65,11 @@ class MeltAnalyzer:
         *,
         display_roots: tuple[str, ...] = (),
     ) -> list[MeltTitlePlan]:
+        if display_roots:
+            self.logger.info("Input sources:")
+            for input_id, display_root in enumerate(display_roots, start=1):
+                self.logger.info("  input #%d: %s", input_id, display_root)
+
         base_plan = self._prepare_duplicates_set(duplicates, display_roots)
 
         analysis_plan: list[MeltTitlePlan] = []
@@ -76,7 +81,13 @@ class MeltAnalyzer:
             skipped_groups: list[MeltGroupPlan] = []
             groups_iter: Iterable[MeltGroupPlan]
             if len(groups) > 1:
-                groups_iter = tqdm(groups, desc="Candidates", unit="set", position=1, **generic_utils.get_tqdm_defaults())
+                groups_iter = tqdm(
+                    groups,
+                    desc="Episodes",
+                    unit="episode",
+                    position=1,
+                    **generic_utils.get_tqdm_defaults(),
+                )
             else:
                 groups_iter = groups
 
@@ -84,12 +95,17 @@ class MeltAnalyzer:
                 self._log_group_inputs(
                     title,
                     group.input_files,
-                    candidate_number=group_index if len(groups) > 1 else None,
+                    episode_number=group_index if len(groups) > 1 else None,
                 )
 
                 # analysis for group
                 try:
-                    analyzed_group, issue = self._analyze_group(group)
+                    analyzed_group, issue = self._analyze_group(
+                        group,
+                        title=title,
+                        episode_number=group_index,
+                        episode_count=len(groups),
+                    )
                 except UnsupportedMeltInputError as err:
                     analyzed_group = None
                     issue = str(err)
@@ -410,13 +426,13 @@ class MeltAnalyzer:
         title: str,
         input_files: MeltInputFiles,
         *,
-        candidate_number: int | None = None,
+        episode_number: int | None = None,
     ) -> None:
-        if candidate_number is not None:
+        if episode_number is not None:
             self.logger.info(
-                "Title %s, candidate #%d: input files:",
+                "Title %s, episode #%d: input files:",
                 title,
-                candidate_number,
+                episode_number,
             )
         else:
             self.logger.info("Title %s: input files:", title)
@@ -445,13 +461,26 @@ class MeltAnalyzer:
 
         for path in sorted(stream_paths - {base_path}, key=ids.__getitem__):
             file_id = ids[path]
-            self.logger.info("Checking video alignment: #%d - #%d", base_file_id, file_id)
             length = self._pick_primary_video_track(tracks[path]["video"], file_id).get("length")
 
-            if _is_length_mismatch(base_length, length):
+            if base_length is None or length is None:
+                self.logger.info(
+                    "Video alignment precheck skipped for file #%d -> base "
+                    "video #%d because a video duration is unavailable.",
+                    file_id,
+                    base_file_id,
+                )
+                issue = None
+            elif _is_length_mismatch(base_length, length):
+                self.logger.info(
+                    "Video alignment required: file #%d -> base video #%d; "
+                    "durations differ (%s vs %s).",
+                    file_id,
+                    base_file_id,
+                    generic_utils.ms_to_time(length),
+                    generic_utils.ms_to_time(base_length),
+                )
                 issue = f"Video length mismatch between #{file_id} and #{base_file_id} (use --allow-video-timeline-mismatch)."
-            elif base_length is None or length is None:
-                continue
             else:
                 if self._videos_have_identical_timeline(
                     base_path,
@@ -459,11 +488,25 @@ class MeltAnalyzer:
                     base_file_id,
                     file_id,
                 ):
-                    continue
+                    self.logger.info(
+                        "Video alignment not required: file #%d matches base "
+                        "video #%d at sampled timestamps.",
+                        file_id,
+                        base_file_id,
+                    )
+                    issue = None
+                else:
+                    self.logger.info(
+                        "Video alignment required: file #%d -> base video #%d; "
+                        "the equal-duration sample check did not confirm "
+                        "identical timelines.",
+                        file_id,
+                        base_file_id,
+                    )
+                    issue = f"Video content mismatch between #{file_id} and #{base_file_id} (use --allow-video-timeline-mismatch)."
 
-                issue = f"Video content mismatch between #{file_id} and #{base_file_id} (use --allow-video-timeline-mismatch)."
-
-            requirements.append(AlignmentRequirement(path, issue))
+            if issue is not None:
+                requirements.append(AlignmentRequirement(path, issue))
 
         return requirements
 
@@ -471,16 +514,27 @@ class MeltAnalyzer:
         self,
         path: str,
         file_id: int,
+        *,
+        context: str | None = None,
+        input_id: int | None = None,
     ) -> media_analysis.MediaAnalysisRequest:
+        source_label = (
+            f"input #{input_id}" if input_id is not None else f"file #{file_id}"
+        )
+        label = f"{context} — {source_label}" if context is not None else source_label
         return media_analysis.MediaAnalysisRequest(
             path=path,
-            label=f"#{file_id}",
+            label=label,
             features=media_analysis.MediaAnalysisFeature.MATCHING,
         )
 
     def _analyze_group(
         self,
         group: MeltGroupPlan,
+        *,
+        title: str | None = None,
+        episode_number: int | None = None,
+        episode_count: int | None = None,
     ) -> tuple[MeltGroupPlan | None, str | None]:
         files = group.input_files.paths
         ids = group.input_files.ids
@@ -509,11 +563,30 @@ class MeltAnalyzer:
         if requirements:
             if self.allow_video_timeline_mismatch:
                 matching_paths = [video_streams[0].path] + [requirement.path for requirement in requirements]
+                if title is not None and episode_number is not None and episode_count is not None:
+                    if episode_count > 1:
+                        matching_context = f"{title} — episode #{episode_number}"
+                    else:
+                        matching_context = title
+                else:
+                    matching_context = None
                 media_analysis_requests = [
-                    self._matching_request(path, ids[path])
+                    self._matching_request(
+                        path,
+                        ids[path],
+                        context=matching_context,
+                        input_id=group.input_files.input_id_for(path),
+                    )
                     for path in matching_paths
                 ]
+                base_file_id = ids[video_streams[0].path]
                 for requirement in requirements:
+                    self.logger.info(
+                        "Full content matching is required during processing: "
+                        "file #%d -> base video #%d.",
+                        ids[requirement.path],
+                        base_file_id,
+                    )
                     self.logger.debug(
                         "%s Continuing due to allow-video-timeline-mismatch; full content matching runs during processing.",
                         requirement.issue,
