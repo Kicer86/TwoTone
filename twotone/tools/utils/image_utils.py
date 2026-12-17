@@ -27,6 +27,6 @@ def image_entropy(path: str) -> float:
     pil_image = Image.open(path)
     image = np.array(pil_image.convert("L"))
     histogram, _ = np.histogram(image, bins = 256, range=(0, 256))
-    histogram = histogram / float(np.sum(histogram))
-    e = entropy(histogram)
+    probabilities = histogram / float(np.sum(histogram))
+    e = entropy(probabilities)
     return float(e)
