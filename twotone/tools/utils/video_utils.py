@@ -29,7 +29,6 @@ from .subtitles_utils import SubtitleFile
 DEFAULT_LOGGER = logging.getLogger("TwoTone.utils.video_utils")
 _SHOWINFO_PTS_TIME_RE = re.compile(r"pts_time:([-+]?(?:\d+(?:\.\d*)?|\.\d+))")
 _SHOWINFO_FRAME_RE = re.compile(r"n: *(\d+).*pts_time:([-+]?(?:\d+(?:\.\d*)?|\.\d+))")
-_STATS_FRAME_RE = re.compile(r"^(\d+)\s+([-+]?\d+)\s+([-+]?\d+/[-+]?\d+)$")
 _MEDIA_STREAM_TYPES = ("video", "audio", "subtitle")
 _OUTPUT_DURATION_TOLERANCE_MS = 1000
 _OUTPUT_END_PACKET_TOLERANCE_MS = 250
@@ -491,8 +490,9 @@ def _timestamp_ranges_for_frame_ranges(
     frame_ranges: list[tuple[int, int]],
     probed_metadata: dict[int, Any],
     correction_ms: int,
+    time_base: Fraction | None = None,
 ) -> list[tuple[float, float]]:
-    """Translate frame-id ranges into contiguous input-timestamp ranges.
+    """Translate frame-id ranges to filter ticks (legacy probes use seconds).
 
     FFmpeg filter frame counters may restart when a stream changes format in
     the middle of a file. Probed global frame ordinals do not, so timestamps
@@ -513,35 +513,33 @@ def _timestamp_ranges_for_frame_ranges(
         return index >= 0 and frame_id <= merged_ranges[index][1]
 
     timestamp_ranges: list[tuple[float, float]] = []
-    run_start_ms: int | None = None
-    run_end_ms: int | None = None
+    run_open = False
     for timestamp_ms, info in sorted(probed_metadata.items()):
+        observation = info.get("observation")
+        if (observation.time_base if observation else None) != time_base:
+            raise RuntimeError(f"0:v:0 inconsistent filter time base at {timestamp_ms} ms")
         if is_selected(int(info["frame_id"])):
-            if run_start_ms is None:
-                run_start_ms = timestamp_ms
-            run_end_ms = timestamp_ms
-        elif run_start_ms is not None and run_end_ms is not None:
-            timestamp_ranges.append((
-                (run_start_ms - correction_ms) / 1000,
-                (run_end_ms - correction_ms) / 1000,
-            ))
-            run_start_ms = run_end_ms = None
-
-    if run_start_ms is not None and run_end_ms is not None:
-        timestamp_ranges.append((
-            (run_start_ms - correction_ms) / 1000,
-            (run_end_ms - correction_ms) / 1000,
-        ))
+            position = observation.pts if observation else (timestamp_ms - correction_ms) / 1000
+            if run_open:
+                timestamp_ranges[-1] = (timestamp_ranges[-1][0], position)
+            else:
+                timestamp_ranges.append((position, position))
+            run_open = True
+        else:
+            run_open = False
 
     return timestamp_ranges
 
 
-def _balanced_timestamp_select_expr(timestamp_ranges: list[tuple[float, float]]) -> str:
+def _balanced_timestamp_select_expr(timestamp_ranges: list[tuple[float, float]], *, exact: bool = False) -> str:
     rounding_margin_s = 0.00075
-    parts = [
-        f"between(t\\,{start - rounding_margin_s:.6f}\\,{end + rounding_margin_s:.6f})"
-        for start, end in timestamp_ranges
-    ]
+    if exact:
+        parts = [f"between(pts\\,{start}\\,{end})" for start, end in timestamp_ranges]
+    else:
+        parts = [
+            f"between(t\\,{start - rounding_margin_s:.6f}\\,{end + rounding_margin_s:.6f})"
+            for start, end in timestamp_ranges
+        ]
 
     def build(items: list[str]) -> str:
         if len(items) == 1:
@@ -550,29 +548,6 @@ def _balanced_timestamp_select_expr(timestamp_ranges: list[tuple[float, float]])
         return f"({build(items[:mid])}+{build(items[mid:])})"
 
     return build(parts)
-
-
-def _read_frame_entries(path: str, correction_ms: int) -> list[tuple[int, int]]:
-    """Read exact frame timestamps written by FFmpeg's encoding statistics."""
-    try:
-        with open(path, encoding="utf-8") as file:
-            lines = file.readlines()
-    except OSError:
-        return []
-
-    entries: list[tuple[int, int]] = []
-    for line in lines:
-        match = _STATS_FRAME_RE.match(line.strip())
-        if match is None:
-            continue
-        frame_id = int(match.group(1))
-        pts = int(match.group(2))
-        time_base = Fraction(match.group(3))
-        if pts in (-2**63, 2**63 - 1) or time_base == 0:
-            continue
-        timestamp_ms = max(0, round(pts * time_base * 1000) + correction_ms)
-        entries.append((frame_id, timestamp_ms))
-    return entries
 
 
 @dataclass(frozen=True, slots=True)
@@ -635,7 +610,8 @@ def extract_frames_at_ranges(
     *frame_ranges* is a list of ``(first_frame_id, last_frame_id)`` inclusive
     ranges using the identifiers stored in *probed_metadata*.
 
-    *probed_metadata* is the dict returned by :func:`probe_frame_timestamps`.
+    *probed_metadata* is the mutable frame view of the shared scan. Legacy
+    callers can also pass the result of :func:`probe_frame_timestamps`.
     For each extracted frame, the ``"path"`` value at the matching timestamp
     key is set to the written file on disk.
 
@@ -647,7 +623,7 @@ def extract_frames_at_ranges(
     temporary subdirectory, which are renamed once exact PTS values are read
     from its encoding statistics.
 
-    Uses ffmpeg's ``select='between(t,a,b)+…'`` filter so only the
+    Uses FFmpeg's select filter on integer PTS (seconds for legacy probes) so only the
     requested frames are encoded and written, and ends the filter graph at
     the following known frame so decoding does not continue through the rest
     of the video. Frame ranges are translated to timestamp ranges first because
@@ -660,15 +636,18 @@ def extract_frames_at_ranges(
     to all requested, known timestamps. Partial extraction must not look like
     a successful scan to callers.
     """
-    if not frame_ranges:
+    if not frame_ranges or not probed_metadata:
         return
 
     logger = logger or DEFAULT_LOGGER
-    timestamp_correction_ms = _showinfo_timestamp_correction_ms(video_path, logger=logger)
+    first = next(iter(probed_metadata.values())).get("observation")
+    exact = first is not None
+    timestamp_correction_ms = 0 if exact else _showinfo_timestamp_correction_ms(video_path, logger=logger)
     timestamp_ranges = _timestamp_ranges_for_frame_ranges(
         frame_ranges,
         probed_metadata,
         timestamp_correction_ms,
+        first.time_base if first else None,
     )
     if not timestamp_ranges:
         return
@@ -679,7 +658,7 @@ def extract_frames_at_ranges(
         timestamp for timestamp, info in probed_metadata.items()
         if int(info["frame_id"]) in requested_frame_ids
     }
-    select_expr = _balanced_timestamp_select_expr(timestamp_ranges)
+    select_expr = _balanced_timestamp_select_expr(timestamp_ranges, exact=exact)
 
     scale_filter = ""
     if isinstance(scale, float):
@@ -699,7 +678,9 @@ def extract_frames_at_ranges(
         ),
         None,
     )
-    if next_timestamp is not None:
+    if next_timestamp is not None and exact:
+        vf_parts.append(f"trim=end_pts={probed_metadata[next_timestamp]['observation'].pts}")
+    elif next_timestamp is not None:
         extraction_end = (next_timestamp - timestamp_correction_ms) / 1000
         vf_parts.append(f"trim=end={extraction_end:.6f}")
     vf_parts.extend([f"select='{select_expr}'", "showinfo"])
@@ -722,7 +703,7 @@ def extract_frames_at_ranges(
         if _SHOWINFO_FRAME_RE.search(line):
             pbar.update(1)
 
-    fallback_options: list[list[str]] = [
+    fallback_options: list[list[str]] = [["-fps_mode", "passthrough"]] if exact else [
         ["-fps_mode", "vfr"],
         ["-fps_mode", "cfr"],
         [],
@@ -771,7 +752,22 @@ def extract_frames_at_ranges(
 
         pbar.close()
 
-        frame_entries = _read_frame_entries(frame_stats_path, timestamp_correction_ms)
+        observations = read_frame_observations(frame_stats_path)
+        if exact:
+            ordered = sorted(expected_timestamps)
+            expected = tuple(probed_metadata[ts]["observation"] for ts in ordered)
+            if observations != expected:
+                mismatch = next(
+                    (i for i, (actual, wanted) in enumerate(zip(observations, expected)) if actual != wanted),
+                    min(len(expected), len(observations)),
+                )
+                raise RuntimeError(
+                    f"Inconsistent extraction for {basename} 0:v:0 at output {mismatch}: "
+                    f"expected {expected[mismatch:mismatch + 1]}, got {observations[mismatch:mismatch + 1]}"
+                )
+            frame_entries = [(frame.frame_id, ts) for frame, ts in zip(observations, ordered)]
+        else:
+            frame_entries = [(frame.frame_id, frame.legacy_ms(timestamp_correction_ms)) for frame in observations]
         frame_files = sorted(
             filename
             for filename in os.listdir(work_dir)

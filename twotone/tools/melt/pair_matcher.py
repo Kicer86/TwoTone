@@ -5,7 +5,7 @@ import os
 from collections.abc import Callable, Sequence
 from functools import partial
 from math import isfinite
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import numpy as np
 from sklearn.linear_model import LinearRegression, RANSACRegressor
@@ -528,13 +528,7 @@ class PairMatcher:
             label,
             len(analysis.frames),
         )
-        return {
-            timestamp: FrameInfo(
-                frame_id=int(info["frame_id"]),
-                path=info["path"],
-            )
-            for timestamp, info in analysis.frames_copy().items()
-        }
+        return cast(FramesInfo, analysis.frames_copy())
 
     def _extract_scene_frames(
         self,

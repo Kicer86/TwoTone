@@ -14,6 +14,9 @@ from common import (
     write_subtitle,
 )
 from parameterized import parameterized
+from PIL import Image
+
+from twotone.tools.melt.melt_cache import MeltCache
 
 from twotone.tools.utils import generic_utils, media_analysis, process_utils, subtitles_utils, video_utils
 
@@ -95,6 +98,76 @@ class UtilsTests(TwoToneTestCase):
             session.fulfill(media_analysis.MediaAnalysisRequest(
                 path, "film", media_analysis.MediaAnalysisFeature.FRAME_TIMESTAMPS,
             ))
+
+    @parameterized.expand([("ordinal", 2, 400), ("ticks", 1, 401)])
+    def test_exact_extraction_rejects_wrong_image_at_same_millisecond(self, _case, ordinal, pts):
+        observation = video_utils.FrameObservation(1, 400, Fraction(1, 10000))
+        frames = media_analysis.FrameTimeline((observation,), None).legacy_frames("input.mkv")
+
+        def extract(args, _interruption, **_kwargs):
+            with open(args[args.index("-stats_enc_pre:v:0") + 1], "w") as file:
+                file.write(f"{ordinal} {pts} 1/10000\n")
+            with open(args[-1].replace("%08d", "00000001"), "wb") as file:
+                file.write(b"frame")
+            return Mock(returncode=0), []
+
+        with patch.object(video_utils, "_start_ffmpeg_streaming", side_effect=extract):
+            with self.assertRaisesRegex(RuntimeError, "input.mkv 0:v:0.*expected.*got"):
+                video_utils.extract_frames_at_ranges("input.mkv", self.wd.path, [(1, 1)], frames)
+        self.assertIsNone(frames[40]["path"])
+
+    @parameterized.expand(["-0.020", "0.120"])
+    def test_exact_scan_cache_and_extraction_share_frame_identity(self, offset):
+        path = os.path.join(self.wd.path, "timed.mkv")
+        run_ffmpeg([
+            "-f", "lavfi", "-i", "testsrc=size=32x24:rate=25:duration=1",
+            "-vf", "negate=enable='gte(n,12)'",
+            "-c:v", "ffv1", "-output_ts_offset", offset, "-avoid_negative_ts", "disabled", path,
+        ])
+        cache = MeltCache(os.path.join(self.wd.path, "cache"), self.logger)
+
+        def session():
+            result = media_analysis.MediaAnalysisSession(
+                self.workspace, generic_utils.InterruptibleProcess(), self.logger,
+            )
+            result.set_persistent_cache(cache)
+            return result
+
+        matching = media_analysis.MediaAnalysisRequest(path, "film", media_analysis.MediaAnalysisFeature.MATCHING)
+        cold = session()
+        samples = cold.fulfill(media_analysis.MediaAnalysisRequest(
+            path, "film", media_analysis.MediaAnalysisFeature.IDENTITY_SAMPLES,
+        )).identity_samples
+        fresh = cold.fulfill(matching)
+        self.assertEqual(fresh.timeline.origin, Fraction(offset))
+        self.assertEqual(fresh.timeline.interval(0), (Fraction(offset), Fraction(offset) + Fraction(1, 25)))
+        self.assertEqual(len(fresh.frames), 25)
+        self.assertIn(fresh.timeline.entries[12], [scene.observation for scene in fresh.scene_candidates])
+        for sample in samples:
+            self.assertEqual(fresh.timeline.entries[sample.frame_id], sample.observation)
+            self.assertEqual(fresh.frames[sample.timestamp_ms]["path"], sample.path)
+
+        warm = session()
+        with patch.object(warm, "_scan", side_effect=AssertionError("unexpected rescan")):
+            restored = warm.fulfill(matching)
+        self.assertEqual(restored.timeline, fresh.timeline)
+        self.assertEqual(restored.scene_candidates, fresh.scene_candidates)
+        frames = restored.frames_copy()
+        self.assertTrue(all(info["path"] is None for info in frames.values()))
+        with patch.object(video_utils, "_showinfo_timestamp_correction_ms", side_effect=AssertionError("reprobe")):
+            video_utils.extract_frames_at_ranges(
+                path, self.wd.path, [(0, 0), (12, 12), (24, 24)], frames,
+                format="png", scale=1.0, logger=self.logger,
+            )
+
+        # Independent sequential decode, without the timeline or select filter.
+        run_ffmpeg(["-i", path, "-fps_mode", "passthrough", os.path.join(self.wd.path, "ref_%02d.png")])
+        extracted = {info["frame_id"]: info["path"] for info in frames.values() if info["path"]}
+        self.assertEqual(sorted(extracted), [0, 12, 24])
+        for ordinal, image in extracted.items():
+            reference = os.path.join(self.wd.path, f"ref_{ordinal + 1:02d}.png")
+            with Image.open(image) as actual, Image.open(reference) as expected:
+                self.assertEqual(actual.tobytes(), expected.tobytes())
 
     def test_frame_ranges_use_separate_timestamps_when_frame_ids_restart(self):
         frames = {
