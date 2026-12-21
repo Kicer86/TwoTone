@@ -6,6 +6,7 @@ from typing import NamedTuple, TypedDict
 import numpy as np
 from sklearn.linear_model import LinearRegression, RANSACRegressor
 
+from . import video_timeline
 from .melt_common import FramesInfo
 
 MAX_BOUNDARY_ERROR_FRAMES = 2
@@ -188,37 +189,6 @@ def drop_crossing_pairs(
     return result, dropped
 
 
-def timeline_frame_ids(frames: FramesInfo, fps: float) -> dict[int, int]:
-    """Map timestamps to decode ordinals augmented with empty timeline slots.
-
-    A nominal FPS can be slightly inaccurate, so using ``timestamp * fps``
-    as an absolute coordinate accumulates a false drift across long videos.
-    Instead, retain decoder ordinals and infer empty presentation slots from
-    local PTS gaps. A slot difference alone cannot establish a timing
-    discontinuity; that requires observed timestamp evidence.
-    """
-    timestamps = sorted(frames)
-    if not timestamps:
-        return {}
-
-    first_timestamp = timestamps[0]
-    coordinate = int(frames[first_timestamp]["frame_id"])
-    result = {first_timestamp: coordinate}
-    previous_timestamp = first_timestamp
-    previous_decode_id = coordinate
-
-    for timestamp in timestamps[1:]:
-        decode_id = int(frames[timestamp]["frame_id"])
-        decode_advance = max(1, decode_id - previous_decode_id)
-        timeline_advance = max(1, round((timestamp - previous_timestamp) * fps / 1000))
-        coordinate += max(decode_advance, timeline_advance)
-        result[timestamp] = coordinate
-        previous_timestamp = timestamp
-        previous_decode_id = decode_id
-
-    return result
-
-
 def is_ratio_acceptable(ratio: float, perfect_ratio: float) -> bool:
     return abs(ratio - perfect_ratio) < MAX_RELATIVE_RATIO_ERROR * perfect_ratio
 
@@ -273,8 +243,8 @@ def classify_global_linear_discontinuities(
     if len(pairs) < 2 or frame_slope <= 0 or lhs_fps <= 0 or rhs_fps <= 0:
         return GlobalLinearDiscontinuityReport([], [])
 
-    lhs_ids = timeline_frame_ids(lhs_all_frames, lhs_fps)
-    rhs_ids = timeline_frame_ids(rhs_all_frames, rhs_fps)
+    lhs_ids = video_timeline.presentation_coordinates(lhs_all_frames, lhs_fps)
+    rhs_ids = video_timeline.presentation_coordinates(rhs_all_frames, rhs_fps)
     try:
         frame_pairs = [(lhs_ids[lhs_ts], rhs_ids[rhs_ts]) for lhs_ts, rhs_ts in pairs]
         decoded_frame_pairs = [
@@ -573,8 +543,8 @@ def relation_diagnostics(
     if len(matching_pairs) < 2:
         return RelationDiagnostics(expected_ratio, len(matching_pairs), True)
 
-    lhs_coordinates = timeline_frame_ids(lhs_all_frames, lhs_fps)
-    rhs_coordinates = timeline_frame_ids(rhs_all_frames, rhs_fps)
+    lhs_coordinates = video_timeline.presentation_coordinates(lhs_all_frames, lhs_fps)
+    rhs_coordinates = video_timeline.presentation_coordinates(rhs_all_frames, rhs_fps)
     try:
         lhs_frame_ids = np.array(
             [lhs_coordinates[lhs] for lhs, _ in matching_pairs],

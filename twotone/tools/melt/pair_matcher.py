@@ -12,7 +12,7 @@ from sklearn.linear_model import LinearRegression, RANSACRegressor
 from tqdm import tqdm
 
 from ..utils import generic_utils, image_utils, media_analysis
-from . import debug_routines, frame_comparison, matching_analysis
+from . import debug_routines, frame_comparison, matching_analysis, video_timeline
 from .boundary_search import BoundarySearch
 from .debug_routines import DebugRoutines
 from .frame_comparison import FrameComparison, MatchingSide
@@ -1240,8 +1240,8 @@ class PairMatcher:
             return f"only {len(matching_pairs)} matched pair(s)"
 
         try:
-            lhs_frame_ids_by_timestamp = matching_analysis.timeline_frame_ids(lhs_all_frames, self.lhs.fps)
-            rhs_frame_ids_by_timestamp = matching_analysis.timeline_frame_ids(rhs_all_frames, self.rhs.fps)
+            lhs_frame_ids_by_timestamp = video_timeline.presentation_coordinates(lhs_all_frames, self.lhs.fps)
+            rhs_frame_ids_by_timestamp = video_timeline.presentation_coordinates(rhs_all_frames, self.rhs.fps)
             lhs_frame_ids = np.array(
                 [lhs_frame_ids_by_timestamp[l] for l, _ in matching_pairs], dtype=float
             )

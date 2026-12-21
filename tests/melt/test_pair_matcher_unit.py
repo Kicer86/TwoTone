@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import cv2 as cv
 import numpy as np
 
-from twotone.tools.melt import debug_routines, frame_comparison, mapping_validation, matching_analysis
+from twotone.tools.melt import debug_routines, frame_comparison, mapping_validation, matching_analysis, video_timeline
 from twotone.tools.melt.boundary_search import BoundarySearch
 from twotone.tools.melt.melt_common import FrameSpan
 from twotone.tools.melt.frame_comparison import (
@@ -2357,9 +2357,9 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch.object(pm.frame_comparison, 'normalize_frames', side_effect=normalize), \
              patch.object(pm, '_make_pairs', side_effect=match) as matching, \
              patch.object(
-                 matching_analysis,
-                 'timeline_frame_ids',
-                 wraps=matching_analysis.timeline_frame_ids,
+                 video_timeline,
+                 'presentation_coordinates',
+                 wraps=video_timeline.presentation_coordinates,
              ) as coordinates:
             refined = pm._refine_global_linear_discontinuities(
                 original, lhs_scenes, rhs_scenes,

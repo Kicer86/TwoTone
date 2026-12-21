@@ -1,14 +1,12 @@
 """Content-aware boundary algorithms for melt frame mappings."""
 
 import logging
-from bisect import bisect_right
-from collections.abc import Callable
 from math import ceil, floor
 
 import numpy as np
 
 from ..utils import image_utils
-from . import frame_comparison
+from . import frame_comparison, video_timeline
 from .frame_comparison import BoundaryVerifyContext, FrameComparison, MatchingSide
 
 
@@ -104,27 +102,6 @@ class BoundarySearch:
             )
         return result
 
-    @staticmethod
-    def _resolve_timestamp_samples(
-        timestamps: list[int],
-        sample_times: list[float],
-        round_sample: Callable[[float], int] = round,
-    ) -> dict[float, tuple[int, int]]:
-        samples: dict[float, tuple[int, int]] = {}
-        for sample_time in set(sample_times):
-            index = bisect_right(timestamps, sample_time)
-            if index > 0 and timestamps[index - 1] == sample_time:
-                timestamp = timestamps[index - 1]
-                samples[sample_time] = timestamp, timestamp
-            elif 0 < index < len(timestamps):
-                previous, following = timestamps[index - 1], timestamps[index]
-                image_timestamp = previous
-                sample_timestamp = round_sample(sample_time)
-                if sample_timestamp == following:
-                    image_timestamp = sample_timestamp
-                samples[sample_time] = sample_timestamp, image_timestamp
-        return samples
-
     def _maybe_insert_verified_boundary(
         self,
         result: list[tuple[int, int]],
@@ -137,17 +114,17 @@ class BoundarySearch:
         rhs_timestamps: list[int],
         verify_context: BoundaryVerifyContext,
     ) -> None:
-        lhs_sample = self._resolve_timestamp_samples(
+        lhs_sample = video_timeline.resolve_samples(
             lhs_timestamps,
             [lhs_time],
         ).get(lhs_time)
-        rhs_sample = self._resolve_timestamp_samples(
+        rhs_sample = video_timeline.resolve_samples(
             rhs_timestamps,
             [rhs_time],
         ).get(rhs_time)
         if lhs_sample is None or rhs_sample is None:
             return
-        lhs_timestamp, rhs_timestamp = lhs_sample[0], rhs_sample[0]
+        lhs_timestamp, rhs_timestamp = lhs_sample.presentation_ms, rhs_sample.presentation_ms
         anchor = result[0] if side == "start" else result[-1]
         if side == "start":
             beyond = lhs_timestamp < anchor[0] or rhs_timestamp < anchor[1]
@@ -214,11 +191,11 @@ class BoundarySearch:
         ]
         samples.append((boundary_lhs_time, boundary_rhs_time))
 
-        lhs_samples = self._resolve_timestamp_samples(
+        lhs_samples = video_timeline.resolve_samples(
             lhs_timestamps,
             [lhs_time for lhs_time, _ in samples],
         )
-        rhs_samples = self._resolve_timestamp_samples(
+        rhs_samples = video_timeline.resolve_samples(
             rhs_timestamps,
             [
                 rhs_time + delta * rhs_frame_ms
@@ -227,23 +204,23 @@ class BoundarySearch:
             ],
         )
         boundary_round = floor if direction < 0 else ceil
-        lhs_samples.update(self._resolve_timestamp_samples(
+        lhs_samples.update(video_timeline.resolve_samples(
             lhs_timestamps,
             [boundary_lhs_time],
             boundary_round,
         ))
-        rhs_samples.update(self._resolve_timestamp_samples(
+        rhs_samples.update(video_timeline.resolve_samples(
             rhs_timestamps,
             [boundary_rhs_time],
             boundary_round,
         ))
         self.comparison.prefetch(
             self.lhs,
-            [image_timestamp for _, image_timestamp in lhs_samples.values()],
+            [sample.image_ms for sample in lhs_samples.values()],
         )
         self.comparison.prefetch(
             self.rhs,
-            [image_timestamp for _, image_timestamp in rhs_samples.values()],
+            [sample.image_ms for sample in rhs_samples.values()],
         )
 
         best: tuple[int, int] | None = None
@@ -268,11 +245,11 @@ class BoundarySearch:
             matched_pair = self._shared_content_at_prediction(
                 verify_context,
                 rhs_time,
-                lhs_sample[1],
+                lhs_sample.image_ms,
                 rhs_samples,
             )
             if matched_pair is not None and gap_samples <= MAX_BOUNDARY_GAP_MISSES:
-                best = lhs_sample[0], rhs_sample[0]
+                best = lhs_sample.presentation_ms, rhs_sample.presentation_ms
                 gap_samples = 0
                 recovery_matches = 0
             elif matched_pair is not None and self._is_recovery_boundary_match(
@@ -285,10 +262,10 @@ class BoundarySearch:
                     self.logger.debug(
                         "Boundary verification recovered after a temporary "
                         "degradation at %dms vs %dms",
-                        lhs_sample[0],
-                        rhs_sample[0],
+                        lhs_sample.presentation_ms,
+                        rhs_sample.presentation_ms,
                     )
-                    best = lhs_sample[0], rhs_sample[0]
+                    best = lhs_sample.presentation_ms, rhs_sample.presentation_ms
                     gap_samples = 0
                     recovery_matches = 0
             else:
@@ -303,7 +280,7 @@ class BoundarySearch:
         verify_context: BoundaryVerifyContext,
         rhs_time: float,
         lhs_timestamp: int,
-        rhs_samples: dict[float, tuple[int, int]],
+        rhs_samples: dict[float, video_timeline.PresentationSample],
     ) -> tuple[int, int] | None:
         jitter = BOUNDARY_PREDICTION_JITTER_FRAMES
         rhs_frame_ms = 1000 / self.rhs.fps
@@ -312,9 +289,9 @@ class BoundarySearch:
             if candidate is not None and self.comparison.boundary_content_matches(
                 verify_context,
                 lhs_timestamp,
-                candidate[1],
+                candidate.image_ms,
             ):
-                return lhs_timestamp, candidate[1]
+                return lhs_timestamp, candidate.image_ms
         return None
 
     def _is_recovery_boundary_match(
