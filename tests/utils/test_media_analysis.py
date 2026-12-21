@@ -6,7 +6,8 @@ from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from twotone.tools.utils.media_analysis import FrameTimeline
+from twotone.tools.utils.video_utils import FrameObservation
+from twotone.tools.utils.media_analysis import FrameTimeline, SceneCandidate
 from twotone.tools.utils import (
     files_utils,
     generic_utils,
@@ -581,9 +582,9 @@ class MediaAnalysisSessionTest(unittest.TestCase):
             with open(frame_stats, "w", encoding="utf-8") as file:
                 file.write("0 0 1/1000\n1 40 1/1000\n2 80 1/1000\n")
             with open(sample_stats, "w", encoding="utf-8") as file:
-                file.write("0 0 1/1000\n1 80 1/1000\n")
+                file.write("0 0 1/1000\n2 80 1/1000\n")
             with open(scene_stats, "w", encoding="utf-8") as file:
-                file.write("0 80 1/1000\n")
+                file.write("2 80 1/1000\n")
             output_pattern = next(value for value in args if "identity_%08d.png" in value)
             for index in (1, 2):
                 with open(output_pattern.replace("%08d", f"{index:08d}"), "wb") as file:
@@ -642,7 +643,7 @@ class MediaAnalysisSessionTest(unittest.TestCase):
         self.assertEqual(result.scene_changes_at(0.3), (80,))
         self.assertEqual(
             result.scene_candidates,
-            (media_analysis.SceneCandidate(80, 0.4),),
+            (SceneCandidate(80, 0.4, FrameObservation(2, 80, Fraction(1, 1000))),),
         )
         self.assertEqual(list(result.frames), [0, 40, 80])
         self.assertEqual(
@@ -699,7 +700,7 @@ class MediaAnalysisSessionTest(unittest.TestCase):
         self.assertEqual(list(result.frames), [1_000_042])
         self.assertEqual(
             result.scene_candidates,
-            (media_analysis.SceneCandidate(1_000_042, 0.4),),
+            (SceneCandidate(1_000_042, 0.4, FrameObservation(0, 24001, Fraction(1, 24))),),
         )
         self.assertTrue(set(result.scene_changes_at(0.3)).issubset(result.frames))
 
@@ -766,9 +767,9 @@ class MediaAnalysisSessionTest(unittest.TestCase):
     def test_identity_samples_do_not_reuse_sparse_frames(self):
         samples = media_analysis.MediaAnalysisSession._build_samples(
             (0, 250, 500, 750, 1000),
-            [(0, 0), (1, 1000)],
+            FrameTimeline((FrameObservation(0, 0, Fraction(1)), FrameObservation(1, 1, Fraction(1))), None),
             ["/first.png", "/last.png"],
-            {},
+            self.path,
         )
 
         self.assertEqual(
@@ -781,13 +782,14 @@ class MediaAnalysisSessionTest(unittest.TestCase):
 
     def test_matching_scan_restores_and_updates_persistent_cache(self):
         persistent = Mock()
-        persistent.load_scene_candidates.return_value = [(80, 0.2), (120, 0.4)]
+        persistent.load_scene_candidates.return_value = (SceneCandidate(80, 0.2), SceneCandidate(120, 0.4))
         persistent.load_frame_probes.return_value = None
         self.session.set_persistent_cache(persistent)
         scanned = media_analysis.VideoScanResult(
             path=os.path.realpath(self.path),
             features=media_analysis.MediaAnalysisFeature.FRAME_TIMESTAMPS,
             frames={0: {"frame_id": 0, "path": "/temporary/sample.png"}},
+            timeline=FrameTimeline((FrameObservation(0, 0, Fraction(1, 25)),), None),
             identity_samples=(),
             decode_error=None,
         )
@@ -814,7 +816,7 @@ class MediaAnalysisSessionTest(unittest.TestCase):
         self.assertEqual(list(result.frames), [0])
         persistent.save_frame_probes.assert_called_once_with(
             os.path.realpath(self.path),
-            {0: {"frame_id": 0, "path": None}},
+            FrameTimeline((FrameObservation(0, 0, Fraction(1, 25)),), None),
         )
         persistent.save_scene_candidates.assert_not_called()
         self.assertIn(
@@ -862,7 +864,7 @@ class MediaAnalysisSessionTest(unittest.TestCase):
 
         persistent.save_scene_candidates.assert_called_once_with(
             os.path.realpath(self.path),
-            [(120, 0.4)],
+            (SceneCandidate(120, 0.4),),
         )
         persistent.save_frame_probes.assert_not_called()
 
@@ -873,10 +875,8 @@ class MediaAnalysisSessionTest(unittest.TestCase):
             logging.getLogger("PersistentMediaAnalysisTest"),
         )
         persistent = Mock()
-        persistent.load_scene_candidates.return_value = [(80, 0.2), (120, 0.4)]
-        persistent.load_frame_probes.return_value = {
-            0: {"frame_id": 0, "path": None},
-        }
+        persistent.load_scene_candidates.return_value = (SceneCandidate(80, 0.2), SceneCandidate(120, 0.4))
+        persistent.load_frame_probes.return_value = FrameTimeline((FrameObservation(0, 0, Fraction(1, 25)),), None)
         session.set_persistent_cache(persistent)
 
         with patch.object(session, "_scan") as scan:
@@ -1015,7 +1015,7 @@ class MediaAnalysisSessionTest(unittest.TestCase):
         self.assertEqual(result.scene_changes_at(0.3), (0,))
         self.assertEqual(
             result.scene_candidates,
-            (media_analysis.SceneCandidate(0, 0.4),),
+            (SceneCandidate(0, 0.4, FrameObservation(0, 0, Fraction(1, 1000))),),
         )
         self.assertEqual(len(result.identity_samples), 1)
 
@@ -1049,6 +1049,15 @@ class MediaAnalysisSessionTest(unittest.TestCase):
             with self.subTest(duration=duration):
                 stream["duration_ts"] = duration
                 self.assertEqual(FrameTimeline.read(path, probe).interval(-1), (Fraction("1.49"), None))
+
+    def test_identity_sample_cannot_borrow_a_nearby_frame(self):
+        with self.assertRaisesRegex(RuntimeError, "identity"):
+            timeline = FrameTimeline((FrameObservation(0, 0, Fraction(1, 10000)),), None)
+            sample = media_analysis.VideoSample(0, 0, 0, "sample.png", FrameObservation(0, 1, Fraction(1, 10000)))
+            media_analysis.VideoScanResult(
+                self.path, media_analysis.MediaAnalysisFeature.FRAME_TIMESTAMPS,
+                timeline.legacy_frames(self.path), (sample,), None, timeline=timeline,
+            )
 
     def test_frame_stats_preserve_millisecond_precision_for_long_timestamps(self):
         stats_path = os.path.join(self.temp_dir.name, "frames.txt")

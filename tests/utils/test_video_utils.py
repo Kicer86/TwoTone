@@ -82,6 +82,20 @@ class UtilsTests(TwoToneTestCase):
             ):
                 video_utils.get_video_full_info("input.mkv", logger=self.logger)
 
+    def test_scan_rejects_two_starts_in_one_millisecond(self):
+        path = os.path.join(self.wd.path, "collision.nut")
+        run_ffmpeg([
+            "-f", "lavfi", "-i", "testsrc=size=32x24:rate=4000",
+            "-frames:v", "4", "-c:v", "ffv1", path,
+        ])
+        session = media_analysis.MediaAnalysisSession(
+            self.workspace, generic_utils.InterruptibleProcess(), self.logger,
+        )
+        with self.assertRaisesRegex(RuntimeError, r"collision.nut 0:v:0.*0 ms.*frame_id=0.*frame_id=1"):
+            session.fulfill(media_analysis.MediaAnalysisRequest(
+                path, "film", media_analysis.MediaAnalysisFeature.FRAME_TIMESTAMPS,
+            ))
+
     def test_frame_ranges_use_separate_timestamps_when_frame_ids_restart(self):
         frames = {
             0: {"frame_id": 0, "path": None},

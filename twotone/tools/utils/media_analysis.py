@@ -159,12 +159,14 @@ class VideoSample:
     timestamp_ms: int
     frame_id: int
     path: str
+    observation: FrameObservation | None = None
 
 
 @dataclass(frozen=True)
 class SceneCandidate:
     timestamp_ms: int
     score: float
+    observation: FrameObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -221,6 +223,23 @@ class VideoScanResult:
     decode_error: str | None
     scene_candidates: tuple[SceneCandidate, ...] = ()
     validated_stream_indices: frozenset[int] | None = None
+    timeline: FrameTimeline | None = None
+
+    def __post_init__(self) -> None:
+        if self.timeline is None:
+            return
+        for kind, items in (("scene", self.scene_candidates), ("identity", self.identity_samples)):
+            for item in items:
+                if item.observation is None:
+                    continue
+                info = self.frames.get(item.timestamp_ms)
+                if info is None or info["observation"] != item.observation:
+                    raise RuntimeError(
+                        f"{self.path} 0:v:0 inconsistent {kind} observation at {item.timestamp_ms} ms: "
+                        f"{item.observation}"
+                    )
+        for sample in self.identity_samples:
+            self.frames[sample.timestamp_ms]["path"] = sample.path
 
     def supports(self, features: MediaAnalysisFeature) -> bool:
         return self.features & features == features
@@ -257,17 +276,17 @@ class PersistentMediaAnalysisCache(Protocol):
     def load_scene_candidates(
         self,
         video_path: str,
-    ) -> list[tuple[int, float]] | None: ...
+    ) -> tuple[SceneCandidate, ...] | None: ...
 
     def save_scene_candidates(
         self,
         video_path: str,
-        candidates: list[tuple[int, float]],
+        candidates: tuple[SceneCandidate, ...],
     ) -> None: ...
 
-    def load_frame_probes(self, video_path: str) -> dict[int, dict] | None: ...
+    def load_frame_probes(self, video_path: str) -> FrameTimeline | None: ...
 
-    def save_frame_probes(self, video_path: str, probes: dict[int, dict]) -> None: ...
+    def save_frame_probes(self, video_path: str, probes: FrameTimeline) -> None: ...
 
 
 class MediaAnalysisSession:
@@ -466,27 +485,24 @@ class MediaAnalysisSession:
 
         features = MediaAnalysisFeature.NONE
         scene_candidates: tuple[SceneCandidate, ...] = ()
-        frames: dict[int, dict] = {}
+        timeline = None
         if requested_features & MediaAnalysisFeature.SCENE_CHANGES:
             cached_candidates = self._persistent_cache.load_scene_candidates(path)
             if cached_candidates is not None:
                 features |= MediaAnalysisFeature.SCENE_CHANGES
-                scene_candidates = tuple(
-                    SceneCandidate(timestamp_ms, score)
-                    for timestamp_ms, score in cached_candidates
-                )
+                scene_candidates = cached_candidates
         if requested_features & MediaAnalysisFeature.FRAME_TIMESTAMPS:
-            cached_frames = self._persistent_cache.load_frame_probes(path)
-            if cached_frames is not None:
+            timeline = self._persistent_cache.load_frame_probes(path)
+            if timeline is not None:
                 features |= MediaAnalysisFeature.FRAME_TIMESTAMPS
-                frames = cached_frames
 
         if features == MediaAnalysisFeature.NONE:
             return None
         return VideoScanResult(
             path=path,
             features=features,
-            frames=frames,
+            timeline=timeline,
+            frames=timeline.legacy_frames(path) if timeline else {},
             identity_samples=(),
             decode_error=None,
             scene_candidates=scene_candidates,
@@ -503,27 +519,13 @@ class MediaAnalysisSession:
             )
             return
         if result.supports(MediaAnalysisFeature.SCENE_CHANGES):
-            candidates = [
-                (candidate.timestamp_ms, candidate.score)
-                for candidate in result.scene_candidates
-            ]
-            self._persistent_cache.save_scene_candidates(result.path, candidates)
-            self.logger.debug(
-                "Persistent media analysis cache stored %d scene candidates for %s.",
-                len(candidates),
-                result.path,
-            )
-        if result.supports(MediaAnalysisFeature.FRAME_TIMESTAMPS):
-            frame_probes = {
-                timestamp: {**info, "path": None}
-                for timestamp, info in result.frames.items()
-            }
-            self._persistent_cache.save_frame_probes(result.path, frame_probes)
-            self.logger.debug(
-                "Persistent media analysis cache stored %d frame timestamps for %s.",
-                len(frame_probes),
-                result.path,
-            )
+            self._persistent_cache.save_scene_candidates(result.path, result.scene_candidates)
+            self.logger.debug("Persistent media analysis cache stored %d scene candidates for %s.",
+                              len(result.scene_candidates), result.path)
+        if result.timeline is not None:
+            self._persistent_cache.save_frame_probes(result.path, result.timeline)
+            self.logger.debug("Persistent media analysis cache stored %d frame timestamps for %s.",
+                              len(result.timeline.entries), result.path)
 
     def result_for(self, path: str) -> VideoScanResult | None:
         real_path = os.path.realpath(path)
@@ -755,7 +757,7 @@ class MediaAnalysisSession:
             args.append("-an")
 
         if needs_primary_null_output:
-            args.extend(["-sn", "-dn", "-fps_mode", "vfr"])
+            args.extend(["-sn", "-dn", "-fps_mode", "passthrough"])
             if features & MediaAnalysisFeature.FRAME_TIMESTAMPS:
                 args.extend([
                     # Keep decoded timestamps instead of quantizing them to nominal FPS.
@@ -772,7 +774,7 @@ class MediaAnalysisSession:
                 # interleave the next scene packet.
                 "-map", "[scenes]",
                 "-an", "-sn", "-dn",
-                "-fps_mode", "vfr",
+                "-fps_mode", "passthrough",
                 # metadata's textual pts_time has only six significant digits.
                 # Preserve exact PTS and time base for long-running videos.
                 "-enc_time_base:v:0", "filter",
@@ -785,7 +787,7 @@ class MediaAnalysisSession:
             args.extend([
                 "-map", "[identity]",
                 "-an", "-sn", "-dn",
-                "-fps_mode", "vfr",
+                "-fps_mode", "passthrough",
                 "-enc_time_base:v:0", "filter",
                 "-stats_enc_pre:v:0", sample_stats_path,
                 "-stats_enc_pre_fmt:v:0", "{ni} {pts} {tb}",
@@ -807,7 +809,6 @@ class MediaAnalysisSession:
 
         duration_s = duration_ms / 1000 if duration_ms is not None and duration_ms > 0 else None
         last_progress_s = 0.0
-        timestamp_correction_ms = self._timestamp_correction_ms(probe)
 
         progress = tqdm(
             total=duration_s,
@@ -854,22 +855,22 @@ class MediaAnalysisSession:
             progress.update(duration_s - last_progress_s)
         progress.close()
 
-        scene_candidates = (
-            self._read_scene_candidates(
-                scene_metadata_path,
-                scene_stats_path,
-                timestamp_correction_ms,
-            )
-            if features & MediaAnalysisFeature.SCENE_CHANGES
-            else ()
+        validated = frozenset(validation_output_streams) if validation_stream_indices is not None else None
+        # Incomplete statistics must not mask FFmpeg's original error.
+        if decode_error is not None:
+            return VideoScanResult(path, features, {}, (), decode_error, validated_stream_indices=validated)
+
+        timeline = (
+            FrameTimeline.read(frame_stats_path, probe)
+            if features & MediaAnalysisFeature.FRAME_TIMESTAMPS else None
         )
-        frames = (
-            self._read_frames(frame_stats_path, timestamp_correction_ms)
-            if features & MediaAnalysisFeature.FRAME_TIMESTAMPS
-            else {}
+        frames = timeline.legacy_frames(path) if timeline else {}
+        scene_candidates = (
+            self._read_scene_candidates(scene_metadata_path, FrameTimeline.read(scene_stats_path, probe), path)
+            if features & MediaAnalysisFeature.SCENE_CHANGES else ()
         )
         if features & MediaAnalysisFeature.IDENTITY_SAMPLES:
-            sample_entries = self._read_frame_entries(sample_stats_path, timestamp_correction_ms)
+            sample_entries = FrameTimeline.read(sample_stats_path, probe)
             sample_files = sorted(
                 os.path.join(scan_dir, filename)
                 for filename in os.listdir(scan_dir)
@@ -879,7 +880,7 @@ class MediaAnalysisSession:
                 target_timestamps,
                 sample_entries,
                 sample_files,
-                frames,
+                path,
             )
         else:
             samples = ()
@@ -888,15 +889,11 @@ class MediaAnalysisSession:
             path=path,
             features=features,
             frames=frames,
+            timeline=timeline,
             identity_samples=samples,
             decode_error=decode_error,
             scene_candidates=scene_candidates,
-            validated_stream_indices=(
-                frozenset(validation_stream_indices)
-                if features & MediaAnalysisFeature.VALIDATE_STREAMS
-                and validation_stream_indices is not None
-                else None
-            ),
+            validated_stream_indices=validated,
         )
 
     @staticmethod
@@ -914,14 +911,6 @@ class MediaAnalysisSession:
             )
 
         return re.sub(r"in stream (\d+)", replace, output)
-
-    @staticmethod
-    def _timestamp_correction_ms(probe: MediaProbeResult) -> int:
-        try:
-            start_time = float(probe.data.get("format", {}).get("start_time") or 0.0)
-        except (TypeError, ValueError):
-            return 0
-        return min(0, round(start_time * 1000))
 
     @staticmethod
     def _merge_results(
@@ -949,6 +938,7 @@ class MediaAnalysisSession:
         return VideoScanResult(
             path=scanned.path,
             features=cached.features | scanned.features,
+            timeline=scanned.timeline or cached.timeline,
             frames=(
                 scanned.frames
                 if scanned.supports(MediaAnalysisFeature.FRAME_TIMESTAMPS)
@@ -979,35 +969,15 @@ class MediaAnalysisSession:
         return "+".join(parts)
 
     @staticmethod
-    def _read_frame_entries(path: str, correction_ms: int) -> list[tuple[int, int]]:
-        return video_utils._read_frame_entries(path, correction_ms)
-
-    @classmethod
-    def _read_frames(cls, path: str, correction_ms: int) -> dict[int, dict]:
-        return {
-            timestamp_ms: {"frame_id": frame_id, "path": None}
-            for frame_id, timestamp_ms in cls._read_frame_entries(path, correction_ms)
-        }
-
-    @staticmethod
     def _read_scene_candidates(
         metadata_path: str,
-        stats_path: str,
-        correction_ms: int,
+        timeline: FrameTimeline,
+        path: str,
     ) -> tuple[SceneCandidate, ...]:
-        try:
-            with open(metadata_path, encoding="utf-8") as file:
-                lines = file.readlines()
-        except OSError:
+        if not timeline.entries and not os.path.exists(metadata_path):
             return ()
-        entries = MediaAnalysisSession._read_frame_entries(stats_path, correction_ms)
-        return MediaAnalysisSession._parse_scene_candidates(lines, entries)
-
-    @staticmethod
-    def _parse_scene_candidates(
-        lines: list[str],
-        entries: list[tuple[int, int]],
-    ) -> tuple[SceneCandidate, ...]:
+        with open(metadata_path, encoding="utf-8") as file:
+            lines = file.readlines()
         expect_score = False
         scores: list[float] = []
         for line in lines:
@@ -1021,42 +991,30 @@ class MediaAnalysisSession:
                 scores.append(float(score_match.group(1)))
                 expect_score = False
 
-        candidates: dict[int, float] = {}
-        for (_, timestamp_ms), score in zip(entries, scores):
-            candidates[timestamp_ms] = max(candidates.get(timestamp_ms, 0.0), score)
-
+        if len(scores) != len(timeline.entries):
+            raise RuntimeError(f"{path} 0:v:0 inconsistent scene scores and timestamps")
         return tuple(
-            SceneCandidate(timestamp, score)
-            for timestamp, score in sorted(candidates.items())
+            SceneCandidate(ms, score, frame)
+            for (ms, frame), score in zip(timeline.legacy_entries(path, require_pts=True), scores)
         )
 
     @staticmethod
     def _build_samples(
         targets: tuple[int, ...],
-        entries: list[tuple[int, int]],
+        timeline: FrameTimeline,
         files: list[str],
-        frames: dict[int, dict],
+        path: str,
     ) -> tuple[VideoSample, ...]:
-        candidates = [
-            (frame_id, timestamp_ms, path)
-            for (frame_id, timestamp_ms), path in zip(entries, files)
-        ]
+        if len(timeline.entries) != len(files):
+            raise RuntimeError(f"{path} 0:v:0 inconsistent identity images and timestamps")
         samples: list[VideoSample] = []
         unmatched_targets = list(targets)
-        for frame_id, timestamp_ms, path in candidates:
+        for (timestamp_ms, frame), image in zip(timeline.legacy_entries(path, require_pts=True), files):
             if not unmatched_targets:
                 break
-            target_ms = min(
-                unmatched_targets,
-                key=lambda target: abs(timestamp_ms - target),
-            )
+            target_ms = min(unmatched_targets, key=lambda target: abs(timestamp_ms - target))
             unmatched_targets.remove(target_ms)
-            if frames:
-                frame_timestamp = min(frames, key=lambda candidate: abs(candidate - timestamp_ms))
-                frame_id = int(frames[frame_timestamp]["frame_id"])
-                frames[frame_timestamp]["path"] = path
-                timestamp_ms = frame_timestamp
-            samples.append(VideoSample(target_ms, timestamp_ms, frame_id, path))
+            samples.append(VideoSample(target_ms, timestamp_ms, frame.frame_id, image, frame))
         return tuple(sorted(samples, key=lambda sample: sample.target_ms))
 
     @staticmethod
