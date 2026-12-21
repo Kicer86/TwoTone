@@ -21,7 +21,7 @@ def _matching(**fields) -> SegmentsMappingResult:
         mapping=mapping,
         lhs_all_frames=fields.pop("lhs_all_frames", {}),
         rhs_all_frames=fields.pop("rhs_all_frames", {}),
-        relation=fields.pop("relation", MappingRelation.GENERIC),
+        relation=fields.pop("relation", MappingRelation.GLOBAL_LINEAR),
         lhs_fps=25.0,
         rhs_fps=25.0,
         **fields,
@@ -56,37 +56,22 @@ class MappingValidationTest(unittest.TestCase):
     def test_accepts_continuous_mapping(self):
         self._validate(_matching())
 
-    def test_refuses_generic_content_gap(self):
+    def test_refuses_unresolved_relation_with_its_reason(self):
+        reason = "50% of 20 matched pairs lie off the best line (limit 25%)"
         with self.assertLogs("test.mapping_validation", level="ERROR"), \
              self.assertRaises(RuntimeError) as raised:
             self._validate(
-                _matching(generic_content_discontinuities=(GAP,)),
-                consumer="subtitle",
+                _matching(
+                    relation=MappingRelation.UNRESOLVED,
+                    unresolved_reason=reason,
+                ),
                 context_label="output #3",
             )
         self.assertIn(
             "Content matching failed for output #3: "
-            "base file #1 ↔ source file #2.",
+            "base file #1 ↔ source file #2. Cannot align audio: the matched video "
+            f"content does not support one time offset with a constant playback speed ({reason}).",
             str(raised.exception),
-        )
-        self.assertIn(
-            "holes in the scene sequence", str(raised.exception),
-        )
-
-    def test_timing_step_is_reported_before_content_gaps(self):
-        with self.assertLogs("test.mapping_validation", level="ERROR"), \
-             self.assertRaises(RuntimeError) as raised:
-            self._validate(_matching(
-                timing_discontinuities=(TIMING_STEP,),
-                generic_content_discontinuities=(GAP,),
-            ), context_label="episode #4")
-        self.assertIn(
-            "Content matching failed for episode #4: "
-            "base file #1 ↔ source file #2.",
-            str(raised.exception),
-        )
-        self.assertIn(
-            "Unsupported audio timeline discontinuity", str(raised.exception),
         )
 
     def test_temporary_frame_offset_limit_allows_only_compensated_excursion(self):
@@ -268,7 +253,7 @@ class MappingValidationTest(unittest.TestCase):
     def test_refuses_an_implausible_speed_change_for_any_relation(self):
         for relation, mapping in (
             (MappingRelation.GLOBAL_LINEAR, [(0, 0), (30000, 12000), (60000, 24000)]),
-            (MappingRelation.GENERIC, [(0, 0), (30000, 45000), (60000, 90000)]),
+            (MappingRelation.UNRESOLVED, [(0, 0), (30000, 45000), (60000, 90000)]),
         ):
             with self.subTest(relation=relation), \
                  self.assertRaises(RuntimeError) as raised:

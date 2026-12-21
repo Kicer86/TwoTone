@@ -13,8 +13,7 @@ from dataclasses import dataclass
 
 from . import matching_analysis
 from .audio_patcher import AudioStrategy, segment_range
-from .melt_common import FrameSpan
-from .pair_matcher import MappingRelation, SegmentsMappingResult
+from .pair_matcher import SegmentsMappingResult
 
 FPS_RATIO_TOLERANCE = 0.001
 # Effective-fps ratios closer to 1.0 than this are treated as the same
@@ -23,18 +22,6 @@ MIN_TEMPO_RATIO_DELTA = 0.005
 # A mapping counts as pure frame-rate drift only when the matched spans
 # agree in wall-clock duration within this fraction.
 MAX_SAME_SPEED_SPAN_DELTA = 0.01
-# An effective-fps tempo ratio may replace the matched pairs' time mapping
-# only when both agree within this fraction; a larger disagreement means
-# the files are not frame-for-frame and the fps ratio says nothing about
-# the time mapping.
-MAX_FPS_VS_OBSERVED_RATIO_ERROR = 0.05
-# Collapsing a linear mapping to one global time-scale requires the
-# matched span to cover at least this fraction of the base video;
-# projecting a global tempo from a small matched window is guesswork.
-MIN_LINEAR_REBUILD_COVERAGE = 0.80
-# Number of subsegments the per-scene audio patcher splits the mapped
-# range into.
-SUBSEGMENT_COUNT = 20
 
 
 @dataclass(frozen=True)
@@ -44,11 +31,6 @@ class AudioPlan:
     strategy: AudioStrategy
     mapping: list[tuple[int, int]]
     unscaled_shift_ms: int = 0
-    collapsed_linear_mapping: bool = False
-
-    @property
-    def segment_count(self) -> int:
-        return SUBSEGMENT_COUNT if self.strategy == AudioStrategy.SUBSEGMENT else 1
 
 
 def plan_audio(
@@ -76,14 +58,7 @@ def plan_audio(
             ),
         )
 
-    mapping = matching_analysis.strict_mapping(matching.mapping)
-    if strategy == AudioStrategy.GLOBAL_TIME_SCALE:
-        return AudioPlan(strategy, mapping)
-
-    collapsed = try_collapse_linear_mapping(mapping, matching.lhs_frame_span, tempo_ratio)
-    if collapsed is not None:
-        return AudioPlan(strategy, collapsed, collapsed_linear_mapping=True)
-    return AudioPlan(strategy, mapping)
+    return AudioPlan(strategy, matching_analysis.strict_mapping(matching.mapping))
 
 
 def choose_strategy(
@@ -92,57 +67,38 @@ def choose_strategy(
 ) -> AudioStrategy:
     """Pick the strategy for fitting the source audio to the base video.
 
-    Decision table (mapping relation × observed drift):
-
-    - GLOBAL_LINEAR, same speed          → UNSCALED
-    - GLOBAL_LINEAR, real speed change   → GLOBAL_TIME_SCALE
-    - GENERIC, pure frame-rate drift     → UNSCALED
-    - GENERIC otherwise                  → SUBSEGMENT
-
-    UNSCALED applies when no global time-scale is needed: a same-speed
-    global-linear relation (a constant offset, or a frame-rate conversion
-    that preserves playback time — different fps but same speed), or a
-    generic match that is a pure frame-rate drift.  Only a genuine
-    playback-speed difference (e.g. a 25 fps PAL transfer vs 24 fps) is
-    time-scaled.  UNSCALED still normalizes through the FLAC-domain flow
-    because mismatched inputs need deterministic trimming and placement; a
-    constant timeline shift carried by the mapping (shared content genuinely
-    starting on different wall-clock positions, with no container offset
-    recording it) is applied at placement time — see
+    *matching* is a validated mapping, so it describes one global linear
+    relation.  UNSCALED applies when no time-scale is needed: a constant
+    offset, or a frame-rate conversion that preserves playback time
+    (different fps but same speed).  Only a genuine playback-speed
+    difference (e.g. a 25 fps PAL transfer vs 24 fps) is time-scaled with
+    GLOBAL_TIME_SCALE.  UNSCALED still normalizes through the FLAC-domain
+    flow because mismatched inputs need deterministic trimming and
+    placement; a constant timeline shift carried by the mapping (shared
+    content genuinely starting on different wall-clock positions, with no
+    container offset recording it) is applied at placement time — see
     ``unscaled_timeline_shift_ms``.
 
     The mapping the chosen strategy must be applied with is built by
     ``plan_audio``: UNSCALED keeps the raw pairs (they only derive a
-    placement shift); GLOBAL_TIME_SCALE needs the strict cleanup for its trim
-    ranges; SUBSEGMENT may additionally collapse an effectively linear match
-    to one clean line (``try_collapse_linear_mapping``) so the subsegment
-    patcher scales correctly — container metadata may sharpen the line's
-    slope there but never override what the pairs observe.  Mapping edges
-    are not touched here — boundary decisions belong to ``PairMatcher``.
+    placement shift); GLOBAL_TIME_SCALE needs the strict cleanup for its
+    trim ranges.  Mapping edges are not touched here — boundary decisions
+    belong to ``PairMatcher``.
     """
-    mapping = matching.mapping
-
-    seg_raw = segment_range(mapping)
+    seg_raw = segment_range(matching.mapping)
     raw_source_span = seg_raw.rhs_end - seg_raw.rhs_start
     raw_base_span = seg_raw.lhs_end - seg_raw.lhs_start
     raw_source_per_base = raw_source_span / raw_base_span if raw_base_span else 1.0
     frame_rate_only_drift = is_frame_rate_only_drift(
-        mapping,
+        matching.mapping,
         tempo_ratio,
         matching.lhs_fps,
         matching.rhs_fps,
     )
-
-    if matching.relation == MappingRelation.GLOBAL_LINEAR:
-        # Scale only when the span ratio is a real speed change and not
-        # merely a same-speed frame-rate conversion.
-        needs_scaling = needs_fps_scaling(raw_source_per_base) and not frame_rate_only_drift
-        return AudioStrategy.GLOBAL_TIME_SCALE if needs_scaling else AudioStrategy.UNSCALED
-
-    if frame_rate_only_drift:
-        return AudioStrategy.UNSCALED
-
-    return AudioStrategy.SUBSEGMENT
+    # Scale only when the span ratio is a real speed change and not merely
+    # a same-speed frame-rate conversion.
+    needs_scaling = needs_fps_scaling(raw_source_per_base) and not frame_rate_only_drift
+    return AudioStrategy.GLOBAL_TIME_SCALE if needs_scaling else AudioStrategy.UNSCALED
 
 
 def needs_fps_scaling(ratio: float) -> bool:
@@ -188,46 +144,6 @@ def is_frame_rate_only_drift(
 
     observed_ratio = source_duration / target_duration
     return abs(observed_ratio - 1.0) < MAX_SAME_SPEED_SPAN_DELTA
-
-
-def try_collapse_linear_mapping(
-    mapping: list[tuple[int, int]],
-    lhs_frame_span: FrameSpan | None,
-    tempo_ratio: float | None,
-) -> list[tuple[int, int]] | None:
-    """Collapse a linear mapping to the two endpoints of a tempo-built line.
-
-    The pairs are frame-quantized and can carry a corrupted anchor from a
-    low-entropy zone; *tempo_ratio* (the effective-fps tempo from
-    container metadata) is free of both defects, so when it agrees with
-    the pairs' slope within ``MAX_FPS_VS_OBSERVED_RATIO_ERROR``,
-    describes a real speed change, and the matched span covers
-    ≥ ``MIN_LINEAR_REBUILD_COVERAGE`` of the base, the mapping is
-    replaced with a two-point line at that tempo — one global time-scale.
-    """
-    if lhs_frame_span is None or tempo_ratio is None or tempo_ratio <= 0:
-        return None
-
-    pairs = sorted(mapping)
-    slope = matching_analysis.linear_mapping_slope(pairs)
-    if slope is None:
-        return None
-    if abs(tempo_ratio / slope - 1.0) >= MAX_FPS_VS_OBSERVED_RATIO_ERROR:
-        return None
-    if abs(tempo_ratio - 1.0) < MIN_TEMPO_RATIO_DELTA:
-        return None
-
-    first_lhs, first_rhs = pairs[0]
-    last_lhs, _ = pairs[-1]
-    lhs_span = last_lhs - first_lhs
-    base_span = lhs_frame_span.duration_ms
-    if base_span <= 0 or lhs_span < base_span * MIN_LINEAR_REBUILD_COVERAGE:
-        return None
-
-    return [
-        (first_lhs, first_rhs),
-        (last_lhs, first_rhs + round(lhs_span * tempo_ratio)),
-    ]
 
 
 def unscaled_timeline_shift_ms(

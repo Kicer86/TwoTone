@@ -310,15 +310,6 @@ class SourceAligner:
             ),
         )
         self.logger.info("  Audio strategy: %s", plan.strategy.value)
-        mapping = plan.mapping
-        if plan.collapsed_linear_mapping:
-            self.logger.info(
-                "  Collapsed linear audio mapping: using %s-%s ↔ %s-%s",
-                generic_utils.ms_to_time(mapping[0][0]),
-                generic_utils.ms_to_time(mapping[-1][0]),
-                generic_utils.ms_to_time(mapping[0][1]),
-                generic_utils.ms_to_time(mapping[-1][1]),
-            )
         if plan.unscaled_shift_ms:
             self.logger.info(
                 "  Unscaled timeline shift: %+d ms (matched content offset)",
@@ -365,11 +356,8 @@ class SourceAligner:
             source_timeline=source_timeline,
             base_timeline=base_timeline,
             fill_gaps_from_base=fill_gaps_from_base,
-            lhs_frames=matching.lhs_all_frames if matching is not None else {},
-            rhs_frames=matching.rhs_all_frames if matching is not None else {},
             strategy=plan.strategy,
             output_mapping_to_video_ms=self._mapping_to_video_ms(base_video, lhs_span),
-            segment_count=plan.segment_count,
             unscaled_shift_ms=plan.unscaled_shift_ms,
         )
 

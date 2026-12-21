@@ -602,33 +602,6 @@ def log_timing_discontinuities(
         )
 
 
-def log_content_discontinuities(
-    logger: logging.Logger,
-    discontinuities: tuple[Discontinuity, ...],
-    *,
-    lhs_id: int,
-    rhs_id: int,
-    rhs_fps: float,
-    include_frame_deficit: bool,
-) -> None:
-    for lhs_from, lhs_to, rhs_from, rhs_to, deficit in discontinuities:
-        suffix = (
-            f", {deficit * rhs_fps / 1000:+.1f} frames"
-            if include_frame_deficit
-            else ""
-        )
-        logger.error(
-            "  Suspected content discontinuity: %s in #%d ↔ %s in #%d "
-            "(%+d ms%s)",
-            format_timestamp_range(lhs_from, lhs_to),
-            lhs_id,
-            format_timestamp_range(rhs_from, rhs_to),
-            rhs_id,
-            deficit,
-            suffix,
-        )
-
-
 class DebugRoutines:
     def __init__(self, debug_dir: str, lhs_all_frames: FramesInfo, rhs_all_frames: FramesInfo) -> None:
         self.it = 0
@@ -671,28 +644,6 @@ class DebugRoutines:
                     rhs_path,
                     os.path.join(target_dir, f"{i:06d}_rhs_{rhs_ts:08d}"),
                 )
-
-    def dump_pairs(self, matches: list[tuple[int, int, int, int]]) -> None:
-        target_dir = os.path.join(self.debug_dir, f"#{self.it} subsegments")
-        self.it += 1
-
-        os.makedirs(target_dir)
-
-        for i, (lhs_ts_b, lhs_ts_e, rhs_ts_b, rhs_ts_e) in enumerate(matches):
-            for ts, side, tag in [
-                (lhs_ts_b, self.lhs_all_frames, f"lhs_b_{lhs_ts_b:08d}"),
-                (lhs_ts_e, self.lhs_all_frames, f"lhs_e_{lhs_ts_e:08d}"),
-                (rhs_ts_b, self.rhs_all_frames, f"rhs_b_{rhs_ts_b:08d}"),
-                (rhs_ts_e, self.rhs_all_frames, f"rhs_e_{rhs_ts_e:08d}"),
-            ]:
-                info = side.get(ts)
-                path = info.get("path") if info else None
-                # Frames extracted into a removed working directory are gone.
-                if path and os.path.exists(path):
-                    self._link_file(
-                        path,
-                        os.path.join(target_dir, f"{i:06d}_{tag}"),
-                    )
 
     def dump_content_discontinuities(
         self,

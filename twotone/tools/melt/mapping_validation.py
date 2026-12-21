@@ -57,7 +57,8 @@ def validate_mapping(
     *consumer* names the track type being aligned (``"audio"`` or
     ``"subtitle"``) in the error.  A temporary frame offset that returns at
     the next matched anchor is accepted up to *max_temporary_frame_offset*
-    frames; every other content discontinuity is refused.
+    frames; every other content discontinuity is refused, as is a mapping
+    whose pairs support no relation.
     """
     lhs_label, rhs_label = f"#{lhs_id}", f"#{rhs_id}"
     speed_ratio = playback_speed_ratio(matching.mapping)
@@ -108,30 +109,20 @@ def validate_mapping(
             logger=logger,
         )
 
-    if matching.generic_content_discontinuities:
-        debug_routines.log_content_discontinuities(
-            logger,
-            matching.generic_content_discontinuities,
-            lhs_id=lhs_id,
-            rhs_id=rhs_id,
-            rhs_fps=matching.rhs_fps,
-            include_frame_deficit=(
-                matching.relation is MappingRelation.GLOBAL_LINEAR
-            ),
-        )
+    if not matching.mapping:
         raise matching_failure_error(
-            "Unresolved suspected content discontinuities: insufficient evidence to rule out "
-            "holes in the scene sequence (e.g. commercial-break cuts) — patching "
-            f"{consumer} across such discontinuities is not supported yet",
+            f"Cannot align {consumer}: no shared video timeline mapping was found.",
             lhs_id=lhs_id,
             rhs_id=rhs_id,
             context_label=context_label,
             logger=logger,
         )
 
-    if not matching.mapping:
+    if matching.relation is MappingRelation.UNRESOLVED:
         raise matching_failure_error(
-            f"Cannot align {consumer}: no shared video timeline mapping was found.",
+            f"Cannot align {consumer}: the matched video content does not support one "
+            f"time offset with a constant playback speed ({matching.unresolved_reason}). "
+            "Internal content edits and variable playback speed are not supported.",
             lhs_id=lhs_id,
             rhs_id=rhs_id,
             context_label=context_label,

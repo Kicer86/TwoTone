@@ -352,40 +352,29 @@ class PairMatcherIntegrationTest(MeltTestBase):
         # A real movie body has several cuts — this is not a degenerate match.
         self.assertGreaterEqual(len(body_grass), 5)
 
-    def test_pair_matcher_precision(self):
-        """Multi-scene sample (82.6s) vs VHS degraded version (78.7s, 1.05x speed, crop, blur)."""
+    def test_pair_matcher_refuses_too_few_scene_anchors(self):
+        """Multi-scene sample (82.6s) vs VHS degraded version (78.7s, 1.05x speed, crop, blur).
+
+        The sample splices five long shots, so the calibrated scene threshold
+        finds too few cuts to pin one line through the matched pairs.  No
+        relation is certified, and melt refuses instead of aligning to an
+        unproven one.
+        """
         file1 = add_to_test_dir(self.wd.path, self.sample_video_file)
         file2 = add_to_test_dir(self.wd.path, self.sample_vhs_video_file)
 
         interruption = generic_utils.InterruptibleProcess()
         pair_matcher = self._make_pair_matcher(interruption, file1, file2, logging.getLogger("PM"))
-        # Keep boundary-search decisions available for platform-specific failures,
+        # Keep matching decisions available for platform-specific failures,
         # without printing the full trace for successful runs.
         with self.assertLogs("PM", level="DEBUG") as trace:
-            mappings = pair_matcher.create_segments_mapping().mapping
+            result = pair_matcher.create_segments_mapping()
         diagnostics = "\n".join(trace.output)
 
-        # At least 6 pairs across the 82s video
-        self.assertGreaterEqual(len(mappings), 6, diagnostics)
-        # Edge: first pair snapped to (0, 0)
-        self.assertEqual(mappings[0], (0, 0), diagnostics)
-        # Edge: last pair near video duration
-        self.assertAlmostEqual(mappings[-1][0], 82582, delta=500)
-        self.assertAlmostEqual(mappings[-1][1], 78700, delta=500)
-        # Monotonicity
-        for i in range(1, len(mappings)):
-            self.assertGreaterEqual(mappings[i][0], mappings[i-1][0])
-            self.assertGreaterEqual(mappings[i][1], mappings[i-1][1])
-
-        # Both edges snapped to video boundaries. Full coverage.
-        coverage = matching_analysis.coverage_summary(
-            mappings,
-            video_utils.get_video_duration(file1),
-            video_utils.get_video_duration(file2),
-            lhs_fps=pair_matcher.lhs.fps,
-            rhs_fps=pair_matcher.rhs.fps,
-        )
-        self.assertTrue(coverage["full_coverage"])
+        self.assertEqual(result.relation, MappingRelation.UNRESOLVED, diagnostics)
+        self.assertRegex(result.unresolved_reason, r"^only [0-3] matched pair\(s\)", diagnostics)
+        with self.assertRaisesRegex(RuntimeError, "does not support one time offset"):
+            _validate(result)
 
     def test_pair_matcher_black_intro_same_length(self):
         """Both files have the same length black intro — boundary should extend through it."""
@@ -576,6 +565,42 @@ class PairMatcherIntegrationTest(MeltTestBase):
         )
         self.assertTrue(coverage["full_coverage"])
 
+    @parameterized.expand([("wide_base", False), ("pan_and_scan_base", True)])
+    def test_pair_matcher_ultra_wide_vs_pan_and_scan(self, _name, reverse):
+        """Same content: an ultra-wide master and a pan & scan transfer of it.
+
+        LHS is a spliced ~2.93:1 master (the geometry of a Cinerama
+        "smilebox" Blu-ray); RHS shows a full-height window of only ~47% of
+        its width, downscaled and lower quality, like a 4:3 TV transfer.
+        The window jumps between shots and pans during one of them.  Both
+        share one timeline, so every pair must be exact and the mapping
+        must cover both videos edge to edge.
+
+        Regression: frames were squashed to a square before hashing, so a
+        pan & scan window never resembled its ultra-wide original.  On a
+        real Blu-ray vs TV transfer of one film, scene matching found no
+        pairs at all ("No matching pairs found between the two files").
+        """
+        file1_path, file2_path = self.edge_fixtures["pan_and_scan"]
+        if reverse:
+            file1_path, file2_path = file2_path, file1_path
+
+        interruption = generic_utils.InterruptibleProcess()
+        pair_matcher = self._make_pair_matcher(interruption, file1_path, file2_path)
+        result = pair_matcher.create_segments_mapping()
+
+        self.assertEqual(result.relation, MappingRelation.GLOBAL_LINEAR)
+        self.assertEqual({rhs - lhs for lhs, rhs in result.mapping}, {0})
+
+        coverage = matching_analysis.coverage_summary(
+            result.mapping,
+            video_utils.get_video_duration(file1_path),
+            video_utils.get_video_duration(file2_path),
+            lhs_fps=pair_matcher.lhs.fps,
+            rhs_fps=pair_matcher.rhs.fps,
+        )
+        self.assertTrue(coverage["full_coverage"])
+
     def test_pair_matcher_different_intro_same_length(self):
         """Files have different high-entropy intros of similar length, then shared content."""
         file1_path, file2_path = self.edge_fixtures["diff_intro_same"]
@@ -607,7 +632,7 @@ class PairMatcherIntegrationTest(MeltTestBase):
         )
         # Both files have 3s intros (grass / atoms). Common content starts at ~3s.
         # Start gaps must match the known intro duration within 1s tolerance.
-        # End gaps effectively 0 — boundary walk + snap reaches video edge.
+        # End gaps effectively 0 — verified extrapolation reaches the video edge.
         self.assertFalse(coverage["full_coverage"])
         self.assertAlmostEqual(coverage["lhs_start_gap_s"], 3.0, delta=1.0)
         self.assertAlmostEqual(coverage["rhs_start_gap_s"], 3.0, delta=1.0)
@@ -645,7 +670,7 @@ class PairMatcherIntegrationTest(MeltTestBase):
         )
         # LHS has 2s grass intro, RHS has 5s atoms intro.
         # Start gaps must match known intro durations within 1s tolerance.
-        # End gaps effectively 0 — boundary walk + snap reaches video edge.
+        # End gaps effectively 0 — verified extrapolation reaches the video edge.
         self.assertFalse(coverage["full_coverage"])
         self.assertAlmostEqual(coverage["lhs_start_gap_s"], 2.0, delta=1.0)
         self.assertAlmostEqual(coverage["rhs_start_gap_s"], 5.0, delta=1.0)
