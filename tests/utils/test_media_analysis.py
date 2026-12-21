@@ -2,9 +2,11 @@ import logging
 import os
 import tempfile
 import unittest
+from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from twotone.tools.utils.media_analysis import FrameTimeline
 from twotone.tools.utils import (
     files_utils,
     generic_utils,
@@ -1017,6 +1019,37 @@ class MediaAnalysisSessionTest(unittest.TestCase):
         )
         self.assertEqual(len(result.identity_samples), 1)
 
+    def test_exact_starts_survive_negative_origin_and_millisecond_collision(self):
+        path = os.path.join(self.temp_dir.name, "frames.txt")
+        with open(path, "w") as file:
+            file.write("0 -2 1/10000\n1 1 1/10000\n2 2 1/10000\n")
+        entries = video_utils.read_frame_observations(path)
+        self.assertEqual([frame.pts for frame in entries], [-2, 1, 2])
+        timeline = media_analysis.FrameTimeline(entries, Fraction(-1, 10000))
+        self.assertEqual(timeline.interval(0), (Fraction(-3, 10000), Fraction(0)))
+        self.assertEqual(timeline.interval(2), (Fraction(1, 10000), None))
+        with self.assertRaisesRegex(RuntimeError, r"input.mkv.*0:v:0.*0 ms.*0.*1"):
+            timeline.legacy_frames(self.path)
+
+    def test_intervals_keep_sparse_starts_and_use_only_exact_video_end(self):
+        path = os.path.join(self.temp_dir.name, "frames.txt")
+        with open(path, "w") as file:
+            file.write("0 0 1/25\n1 4 1/25\n2 NOPTS 1/25\n3 6 1/25\n")
+        probe = self._probe_result()
+        probe.data["format"] = {"start_time": "1.25", "duration": "500"}
+        stream = probe.data["streams"][0]
+        stream.update(start_pts=1250, time_base="1/1000", duration_ts=300)
+        timeline = FrameTimeline.read(path, probe)
+        self.assertEqual(timeline.interval(0), (Fraction("1.25"), Fraction("1.41")))
+        self.assertEqual(timeline.interval(1), (Fraction("1.41"), None))
+        self.assertIsNone(timeline.interval(2))
+        self.assertEqual(timeline.interval(3), (Fraction("1.49"), Fraction("1.55")))
+        self.assertEqual(list(timeline.legacy_frames(self.path)), [0, 160, 240])
+        for duration in ("N/A", 0, 200):
+            with self.subTest(duration=duration):
+                stream["duration_ts"] = duration
+                self.assertEqual(FrameTimeline.read(path, probe).interval(-1), (Fraction("1.49"), None))
+
     def test_frame_stats_preserve_millisecond_precision_for_long_timestamps(self):
         stats_path = os.path.join(self.temp_dir.name, "frames.txt")
         with open(stats_path, "w", encoding="utf-8") as file:
@@ -1025,11 +1058,11 @@ class MediaAnalysisSessionTest(unittest.TestCase):
                 "26630 26655664 1/24000\n"
             )
 
-        entries = self.session._read_frame_entries(stats_path, correction_ms=-21)
+        entries = [(f.frame_id, f.legacy_ms(-21)) for f in video_utils.read_frame_observations(stats_path)]
 
         self.assertEqual(entries, [(26629, 1110630), (26630, 1110632)])
 
-    def test_frame_stats_discard_missing_timestamp_sentinel(self):
+    def test_frame_stats_keep_missing_timestamp_outside_playable_view(self):
         stats_path = os.path.join(self.temp_dir.name, "frames.txt")
         with open(stats_path, "w", encoding="utf-8") as file:
             file.write(
@@ -1037,7 +1070,10 @@ class MediaAnalysisSessionTest(unittest.TestCase):
                 "1 2 1/25\n"
             )
 
-        entries = self.session._read_frame_entries(stats_path, correction_ms=0)
+        timeline = FrameTimeline(video_utils.read_frame_observations(stats_path), None)
+        self.assertIsNone(timeline.entries[0].pts)
+        self.assertIsNone(timeline.interval(0))
+        entries = [(info["frame_id"], ms) for ms, info in timeline.legacy_frames(self.path).items()]
 
         self.assertEqual(entries, [(1, 80)])
 

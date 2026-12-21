@@ -4,7 +4,9 @@ import enum
 import logging
 import os
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Protocol
 
 from tqdm import tqdm
@@ -12,6 +14,7 @@ from tqdm import tqdm
 from . import generic_utils, video_utils
 from .files_utils import Workspace
 from .generic_utils import InterruptibleProcess
+from .video_utils import FrameObservation
 
 _SCENE_FRAME_RE = re.compile(
     r"^frame:\d+\s+pts:\S+\s+pts_time:\S+"
@@ -69,6 +72,85 @@ def identity_timestamps(duration_ms: int, fps: float) -> tuple[int, ...]:
         round(last_timestamp * index / (_IDENTITY_SAMPLE_COUNT - 1))
         for index in range(_IDENTITY_SAMPLE_COUNT)
     }))
+
+
+@dataclass(frozen=True)
+class FrameTimeline:
+    """Ordered filter observations, including slots with missing timestamps.
+
+    FFmpeg subtracts the format start by default. Keep that transform separate
+    from the historical negative-only correction used by millisecond clients.
+    stream_end is in source seconds, from the video stream alone.
+    """
+    entries: tuple[FrameObservation, ...]
+    origin: Fraction | None
+    stream_end: Fraction | None = None
+
+    @classmethod
+    def read(cls, path: str, probe: "MediaProbeResult") -> "FrameTimeline":
+        try:
+            origin = Fraction(str(probe.data["format"]["start_time"]))
+        except (KeyError, ValueError, TypeError, ZeroDivisionError):
+            origin = None
+        stream: dict = next((s for s in probe.data.get("streams", []) if s.get("codec_type") == "video"), {})
+        end = None
+        try:
+            duration = int(stream["duration_ts"])
+            base = Fraction(stream["time_base"])
+            if duration > 0 and base > 0:
+                end = (int(stream["start_pts"]) + duration) * base
+        except (KeyError, ValueError, TypeError, ZeroDivisionError):
+            pass
+        return cls(video_utils.read_frame_observations(path), origin, end)
+
+    @property
+    def correction_ms(self) -> int:
+        return min(0, round(self.origin * 1000)) if self.origin is not None else 0
+
+    def interval(self, index: int) -> tuple[Fraction, Fraction | None] | None:
+        """Half-open start-to-next-start bounds in source seconds (filter
+        seconds for unknown origin). A gap does not prove a hold or an edit.
+        """
+        if index < 0:
+            index += len(self.entries)
+            if index < 0:
+                raise IndexError(index)
+        start = self.entries[index].start
+        if start is None:
+            return None
+        start += self.origin or 0
+        if index + 1 < len(self.entries):
+            end = self.entries[index + 1].start
+            if end is not None:
+                end += self.origin or 0
+        else:
+            end = self.stream_end if self.origin is not None else None
+        return start, end if end is not None and end > start else None
+
+    def legacy_entries(self, path: str, *, require_pts: bool = False) -> Iterator[tuple[int, FrameObservation]]:
+        """Validate before indexing by the clamped, rounded matching clock."""
+        correction = self.correction_ms
+        previous_ms = -1
+        previous = None
+        for frame in self.entries:
+            if frame.pts is None:
+                if require_pts:
+                    raise RuntimeError(f"{path} 0:v:0 missing filter PTS at frame {frame.frame_id}")
+                continue
+            timestamp = frame.legacy_ms(correction)
+            if timestamp <= previous_ms:
+                raise RuntimeError(
+                    f"{path} 0:v:0 ambiguous millisecond timeline at {timestamp} ms: "
+                    f"{previous} followed by {frame}"
+                )
+            yield timestamp, frame
+            previous_ms, previous = timestamp, frame
+
+    def legacy_frames(self, path: str) -> dict[int, dict]:
+        return {
+            ms: {"frame_id": frame.frame_id, "path": None, "observation": frame}
+            for ms, frame in self.legacy_entries(path)
+        }
 
 
 @dataclass(frozen=True)

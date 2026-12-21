@@ -10,6 +10,7 @@ import time
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -572,6 +573,50 @@ def _read_frame_entries(path: str, correction_ms: int) -> list[tuple[int, int]]:
         timestamp_ms = max(0, round(pts * time_base * 1000) + correction_ms)
         entries.append((frame_id, timestamp_ms))
     return entries
+
+
+@dataclass(frozen=True, slots=True)
+class FrameObservation:
+    """FFmpeg stats_enc_pre with passthrough sync and the filter time base.
+
+    ni is the input frame ordinal. pts is neither packet PTS nor decode DTS.
+    Missing PTS remains in sequence so scores and images cannot shift slots.
+    """
+    frame_id: int
+    pts: int | None
+    time_base: Fraction
+
+    @property
+    def start(self) -> Fraction | None:
+        return None if self.pts is None else self.pts * self.time_base
+
+    def legacy_ms(self, correction_ms: int) -> int:
+        start = self.start
+        if start is None:
+            raise RuntimeError(f"Missing filter PTS at frame {self.frame_id}")
+        return max(0, round(start * 1000) + correction_ms)
+
+
+def read_frame_observations(path: str) -> tuple[FrameObservation, ...]:
+    bases: dict[str, Fraction] = {}
+    entries = []
+    try:
+        file = open(path, encoding="utf-8")
+    except FileNotFoundError:
+        return ()
+    with file:
+        for index, line in enumerate(file, 1):
+            try:
+                ordinal, ticks, base = line.split()
+                if base not in bases:
+                    bases[base] = Fraction(base)
+                pts = None if ticks in {"N/A", "NOPTS", "nan"} else int(ticks)
+                if pts in (-2**63, 2**63 - 1) or bases[base] <= 0:
+                    pts = None
+                entries.append(FrameObservation(int(ordinal), pts, bases[base]))
+            except (ValueError, ZeroDivisionError) as error:
+                raise RuntimeError(f"Invalid frame statistics at {path}:{index}") from error
+    return tuple(entries)
 
 
 def extract_frames_at_ranges(
