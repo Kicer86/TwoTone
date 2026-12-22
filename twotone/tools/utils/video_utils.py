@@ -946,6 +946,7 @@ def validate_media_output(
     *,
     expected_stream_counts: Mapping[str, int] | None = None,
     expected_duration_ms: int | None = None,
+    expected_start_ms: int | None = None,
 ) -> None:
     """Verify a generated media file before it may replace its destination.
 
@@ -1004,6 +1005,14 @@ def validate_media_output(
         )
 
     content_end_ms = expected_duration_ms
+    if expected_start_ms is not None:
+        actual_start_ms = _seconds_to_ms(packet_stream.get("start_time"))
+        if actual_start_ms is None or abs(actual_start_ms - expected_start_ms) > 1:
+            raise RuntimeError(
+                f"Generated video starts at {actual_start_ms} ms, expected {expected_start_ms} ms"
+            )
+        if content_end_ms is not None:
+            content_end_ms += expected_start_ms
     if content_end_ms is None:
         content_end_ms = _stream_duration_ms(packet_stream) or actual_duration_ms
     last_packet_ms = _last_content_packet_timestamp_ms(

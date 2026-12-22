@@ -1,6 +1,8 @@
 import logging
 import os
+import subprocess
 import tempfile
+from array import array
 import unittest
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
@@ -729,6 +731,69 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
 
             with open(expected_pcm, "rb") as expected, open(actual_pcm, "rb") as actual:
                 self.assertEqual(actual.read(), expected.read())
+
+    @staticmethod
+    def _mux_timed_tracks(performer, base, source, *, chapters=None, subtitles=False):
+        video = (VideoStreamRef(base, 0, 0, None),)
+        audio = () if subtitles else (AudioStreamRef(source, 1, 1, "eng"),)
+        cues = (SubtitleStreamRef(source, 1, 1, "eng"),) if subtitles else ()
+        inputs = MeltInputFiles([base] if base == source else [base, source])
+        performer.timeline.set_input_file_ids(inputs.ids)
+        plan = performer.timeline.plan_preparation(video, audio, cues, set(), chapters)
+        length = performer.timeline.media_analysis.probe(base).primary_video_track["length"]
+        group = MeltGroupPlan(
+            input_files=inputs, video_streams=video, audio_streams=audio, subtitle_streams=cues,
+            chapter_source=chapters, preparation=plan,
+            files_details={base: {"tracks": {"video": [{"tid": 0, "length": length}]}}},
+        )
+        performer.process_duplicates((MeltTitlePlan("test", (group,)),))
+        return os.path.join(performer.output_dir, "test", "output.mkv"), plan
+
+    def test_negative_matroska_origin_is_rebased_once(self):
+        performer = self._make_performer()
+        path = os.path.join(performer.workspace.root, "negative.mkv")
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=3",
+            "-f", "lavfi", "-i", "sine=r=48000:d=3",
+            "-vf", "setpts=PTS-0.8/TB", "-af", "asetpts=PTS-0.4/TB",
+            "-fps_mode", "passthrough", "-avoid_negative_ts", "disabled",
+            "-c:v", "ffv1", "-c:a", "pcm_s16le", path,
+        ], expected_path=path)
+        result, plan = self._mux_timed_tracks(performer, path, path)
+        self.assertEqual(plan.clocks[path].to_source(400), -400)
+        self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "video", 0), 0)
+        self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "audio", 1), 400)
+        self.assertEqual(performer.timeline.audio_coverage(result, 1).sample_count, 144000)
+
+    @parameterized.expand([("mkv", 3, 5), ("mp4", 3, 5), ("mkv", 5, 3), ("mp4", 5, 3)])
+    def test_mux_relocates_audio_with_its_source_video(self, extension, video_start, audio_start):
+        performer = self._make_performer()
+        base = os.path.join(performer.workspace.root, "base.mkv")
+        path = os.path.join(performer.workspace.root, "source." + extension)
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=4", "-c:v", "ffv1", base,
+        ], expected_path=base)
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=4",
+            "-f", "lavfi", "-i", "aevalsrc=eq(n\\,4800)+eq(n\\,60000):s=48000:d=1.315",
+            "-vf", f"setpts=PTS+{video_start}/TB", "-af", f"asetpts=PTS+{audio_start}/TB",
+            "-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "aac", path,
+        ], expected_path=path)
+        result, _ = self._mux_timed_tracks(performer, base, path)
+        start = performer.timeline.audio_content_start_ms(performer.timeline.stream_info(result, "audio", 1))
+        picture = performer.timeline.source_stream_start_offset_ms(result, "video", 0)
+        # Positive MP4 edits may leave an unsignalled AAC access unit
+        # before the first event. Preserve those samples as presented.
+        original_start = performer.timeline.source_stream_start_offset_ms(path, "audio", 1)
+        self.assertEqual(picture, max(0, video_start * 1000 - original_start))
+        samples = array("h", subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", result, "-map", "0:a", "-f", "s16le", "-",
+        ]))
+        for expected in (4800, 60000):
+            peak = max(range(expected - 1500, expected + 1500), key=lambda i: abs(samples[i]))
+            self.assertGreater(abs(samples[peak]), 1000)
+            self.assertAlmostEqual((start - picture) * 48 + peak,
+                                   (audio_start - video_start) * 48000 + expected, delta=48)
 
     def test_length_matching_audio_uses_direct_passthrough_when_safe(self):
         performer = self._make_performer()
