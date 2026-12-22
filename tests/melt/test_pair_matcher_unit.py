@@ -120,6 +120,39 @@ class PairMatcherUnitTest(unittest.TestCase):
         self.assertEqual(len(pairs), 1)
         self.assertIn("only 1 matched pair", pm._certify_global_linear(pairs, [], [])[1])
 
+    def test_sampled_anchor_requires_visual_support_for_a_one_frame_correction(self):
+        pm = self._make_pm_with_frames(list(range(0, 4040, 40)), list(range(0, 4040, 40)))
+        pairs = [(t, t) for t in range(0, 4001, 800)]
+        pairs[2] = (1600, 1640)
+        checked = {pair: 2 for pair in pairs}
+        checked.update({(1640, 1640): 4, (1600, 1600): None})
+        with patch.object(pm, "_normalize_extracted", return_value=({}, {})):
+            self.assertEqual(pm._refine_sampled_pairs(pairs, checked), pairs)
+            checked[1600, 1600] = 2
+            refined = pm._refine_sampled_pairs(pairs, checked)
+        self.assertEqual(refined, [(t, t) for t in range(0, 4001, 800)])
+
+    def test_sampled_anchor_outside_one_frame_requires_strong_overlap(self):
+        timestamps = list(range(0, 4040, 40))
+        shifted = [t + 20 if 1600 <= t <= 1680 else t for t in timestamps]
+        pm = self._make_pm_with_frames(timestamps, shifted)
+        pairs = [(t, t) for t in range(0, 4001, 800)]
+        pairs[2] = (1600, 1660)
+        checked = {pair: 2 for pair in pairs}
+        checked.update({(1640, 1660): 18, (1600, 1620): None})
+        with patch.object(pm, "_normalize_extracted", return_value=({}, {})):
+            self.assertEqual(pm._refine_sampled_pairs(pairs, checked), pairs)
+            checked[1640, 1660] = 4
+            self.assertEqual(pm._refine_sampled_pairs(pairs, checked)[2], (1640, 1660))
+
+    def test_sampled_anchor_does_not_hide_an_offset_step(self):
+        pm = self._make_pm_with_frames(list(range(0, 4040, 40)), list(range(0, 4040, 40)))
+        pairs = [(t, t) for t in range(0, 4001, 800)]
+        pairs[2] = (1600, 1720)
+        with patch.object(pm.frame_comparison, "prefetch") as extract:
+            self.assertEqual(pm._refine_sampled_pairs(pairs, {}), pairs)
+        extract.assert_not_called()
+
     def test_no_cuts_sample_budget_and_no_duplicate_verification(self):
         pm = self._make_pair_matcher()
         for side in (pm.lhs, pm.rhs):

@@ -19,7 +19,7 @@ from .frame_comparison import FrameComparison, MatchingSide
 from .matching_analysis import Discontinuity, DiscontinuityGroup
 from .melt_cache import MeltCache
 from .melt_common import FrameInfo, FrameSpan, FramesInfo
-from .ordered_matching import Candidate, Discovery, discover
+from .ordered_matching import Candidate, Discovery, Pair, discover
 from .phash_cache import PhashCache
 
 GlobalLinearDiscontinuityReport = matching_analysis.GlobalLinearDiscontinuityReport
@@ -721,10 +721,13 @@ class PairMatcher:
         self.discovery = Discovery((tuple(precise),)) if precise else Discovery()
         if len(precise) < 4:
             sampled = self._sample_long_shots(lhs, rhs, checked)
-            if len(sampled.pairs) >= 6 or len(sampled.runs) > 1 or sampled.alternative:
-                self.frame_comparison.verify_geometry = True
+            if len(sampled.runs) > 1 or sampled.alternative:
                 self.discovery = sampled
                 return sampled.pairs
+            if len(sampled.pairs) >= 6:
+                self.frame_comparison.verify_geometry = True
+                self.discovery = sampled
+                return self._refine_sampled_pairs(sampled.pairs, checked)
         return precise
 
     def _sample_long_shots(
@@ -752,6 +755,36 @@ class PairMatcher:
             if len(result.pairs) >= 6:
                 break
         return result
+
+    def _refine_sampled_pairs(self, pairs: list[Pair], checked: dict[Pair, int | None]) -> list[Pair]:
+        options = sample_retrieval.adjacent_candidates(
+            pairs, sorted(self.lhs.all_frames), sorted(self.rhs.all_frames), checked,
+        )
+        if not options:
+            return pairs
+        candidates = {pair for choices, _ in options.values() for pair in choices}
+        left = sorted({l for l, _ in candidates})
+        right = sorted({r for _, r in candidates})
+        self.frame_comparison.prefetch(self.lhs, left)
+        self.frame_comparison.prefetch(self.rhs, right)
+        lhs, rhs = self._normalize_extracted(left, right)
+        sample_retrieval.verify_pairs(
+            {t: frame_comparison.extracted_path(info) for t, info in lhs.items()},
+            {t: frame_comparison.extracted_path(info) for t, info in rhs.items()},
+            candidates, checked,
+        )
+        replacements = {}
+        for original, (choices, limit) in options.items():
+            supported = [
+                (score, pair) for pair in choices
+                if (score := checked[pair]) is not None and score <= limit
+            ]
+            if supported:
+                replacements[original] = min(supported)[1]
+        refined = [replacements.get(pair, pair) for pair in pairs]
+        if any(a >= c or b >= d for (a, b), (c, d) in zip(refined, refined[1:])):
+            return pairs
+        return refined
 
     def _precision_pairs(
         self, lhs: FramesInfo, rhs: FramesInfo, initial: list[tuple[int, int]],

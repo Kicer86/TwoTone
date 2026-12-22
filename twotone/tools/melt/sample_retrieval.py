@@ -1,5 +1,6 @@
 """Bounded candidate retrieval on informative scene and long-shot samples."""
 
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from functools import lru_cache
 from heapq import nsmallest
@@ -8,10 +9,10 @@ from logging import Logger
 import cv2 as cv
 import numpy as np
 
-from . import picture_geometry
-from .frame_comparison import extracted_path
+from . import matching_analysis, picture_geometry
+from .frame_comparison import MIN_PHASH_CUTOFF, extracted_path
 from .melt_common import FramesInfo
-from .ordered_matching import Candidate, Discovery, discover
+from .ordered_matching import Candidate, Discovery, Pair, discover
 from .phash_cache import PhashCache
 
 
@@ -76,13 +77,7 @@ def verify_samples(lhs: dict[int, str], rhs: dict[int, str], hashes: list[Candid
     by_hash = {(c.left, c.right) for c in hashes}
     by_orb = orb_candidates(lhs, rhs)
 
-    @lru_cache(maxsize=32)
-    def features(path: str) -> picture_geometry.Features:
-        return picture_geometry.describe(_read(path), "sift")
-
-    for l, r in sorted((by_hash | by_orb) - checked.keys()):
-        evidence = picture_geometry.compare(features(lhs[l]), features(rhs[r]))
-        checked[l, r] = evidence.distance if evidence else None
+    verify_pairs(lhs, rhs, by_hash | by_orb, checked)
     supported = [Candidate(l, r, distance) for (l, r), distance in checked.items()
                  if distance is not None and l in lhs and r in rhs]
     logger.debug("Verified samples %s", supported)
@@ -92,3 +87,62 @@ def verify_samples(lhs: dict[int, str], rhs: dict[int, str], hashes: list[Candid
                  len(pairs), len(pairs & by_hash), len(by_hash), len(pairs & by_orb), len(by_orb),
                  len(supported), len(checked), result.runs)
     return result
+
+
+def verify_pairs(
+    lhs: dict[int, str], rhs: dict[int, str], pairs: set[Pair], checked: dict[Pair, int | None],
+) -> None:
+    @lru_cache(maxsize=32)
+    def features(path: str) -> picture_geometry.Features:
+        return picture_geometry.describe(_read(path), "sift")
+
+    for l, r in sorted(pairs - checked.keys()):
+        evidence = picture_geometry.compare(features(lhs[l]), features(rhs[r]))
+        checked[l, r] = evidence.distance if evidence else None
+
+
+def adjacent_candidates(
+    pairs: list[Pair], lhs: list[int], rhs: list[int], checked: dict[Pair, int | None],
+) -> dict[Pair, tuple[list[Pair], int]]:
+    """Propose one-frame corrections for sampling jitter in a single run.
+
+    Keep the original discovery intact. Only propose neighbours that
+    improve timing without crossing another anchor or moving an edge.
+    """
+    prediction = matching_analysis.timestamp_predictor(pairs)
+    if prediction is None:
+        return {}
+    slope, intercept = prediction
+    candidates = {}
+    for n, (l, r) in enumerate(pairs):
+        i, j = bisect_left(lhs, l), bisect_left(rhs, r)
+        if not (0 < i < len(lhs) - 1 and 0 < j < len(rhs) - 1):
+            continue
+        residual = r - (slope * l + intercept)
+        step = 1 if residual > 0 else -1
+        a, b = lhs[i + step], rhs[j - step]
+        frame = min((l - lhs[i - 1]) * slope, (lhs[i + 1] - l) * slope,
+                    r - rhs[j - 1], rhs[j + 1] - r)
+        if not 0.5 * frame < abs(residual) < matching_analysis.MAX_GLOBAL_LINEAR_STEP_ERROR_FRAMES * frame:
+            continue
+        # A tie in picture quality favours the more consistent timestamp.
+        # Beyond one frame, require an independently strong match within
+        # one frame instead of ranking tiny hash differences across crops.
+        distance = checked[l, r]
+        if distance is None:
+            continue
+        limit = MIN_PHASH_CUTOFF if abs(residual) > frame else min(distance, MIN_PHASH_CUTOFF)
+        options = []
+        for x, y in ((a, r), (l, b)):
+            if n and (x <= pairs[n - 1][0] or y <= pairs[n - 1][1]):
+                continue
+            if n + 1 < len(pairs) and (x >= pairs[n + 1][0] or y >= pairs[n + 1][1]):
+                continue
+            # A neighbour separated by a missing frame is not sampling jitter.
+            if max(abs(x - l) * slope, abs(y - r)) >= 2 * frame:
+                continue
+            if abs(y - (slope * x + intercept)) < min(abs(residual), frame):
+                options.append((x, y))
+        if options:
+            candidates[l, r] = (options, limit)
+    return candidates
