@@ -59,8 +59,13 @@ def overlap_distance(lhs: np.ndarray, rhs: np.ndarray, transform: Transform) -> 
     if min(w, h) < 16:
         return None
     overlap = w * h / max(rhs.size, lhs.size * scale ** 2)
-    warped = cv.warpAffine(lhs, np.array([[scale, 0, x - left], [0, scale, y - top]], dtype=np.float32), (w, h))
-    a = imagehash.phash(Image.fromarray(warped), hash_size=16)
+    # Keep interpolation independent of OpenCV's version-specific warpAffine
+    # rounding. Pillow maps output to input, with pixel centres at half-integers
+    # instead of the integer coordinates used by the feature fit.
+    inverse = (1 / scale, 0, (left - x - 0.5) / scale + 0.5,
+               0, 1 / scale, (top - y - 0.5) / scale + 0.5)
+    warped = Image.fromarray(lhs).transform((w, h), Image.Transform.AFFINE, inverse, Image.Resampling.BILINEAR)
+    a = imagehash.phash(warped, hash_size=16)
     b = imagehash.phash(Image.fromarray(rhs[top:bottom, left:right]), hash_size=16)
     return overlap, int(a - b)
 

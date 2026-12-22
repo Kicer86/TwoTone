@@ -4,10 +4,19 @@ import cv2 as cv
 import numpy as np
 
 from melt.benchmark_geometry import calibrate, rank, sequence_scores
-from twotone.tools.melt.picture_geometry import compare, describe
+from twotone.tools.melt.picture_geometry import compare, describe, overlap_distance
 
 
 class GeometryBenchmarkTest(unittest.TestCase):
+    def test_scaled_overlap_samples_pixel_centres_after_cropping(self):
+        image = np.random.default_rng(42).integers(0, 256, (129, 129), dtype=np.uint8)
+        # The first shared pixel (4, 6) maps to (0.5, 0.5). Each step
+        # advances two source pixels, so every sample averages a 2x2 block.
+        reduced = image[:128, :128].reshape(64, 2, 64, 2).mean(axis=(1, 3)).astype(np.uint8)
+        target = np.pad(reduced, ((6, 0), (4, 0)))
+        match = overlap_distance(image, target, (0.5, 3.75, 5.75))
+        self.assertEqual(match, (reduced.size / target.size, 0))
+
     def test_overlap_and_prediction_across_a_reframe(self):
         rng = np.random.default_rng(42)
         image = cv.GaussianBlur(rng.integers(0, 256, (256, 640), dtype=np.uint8), (3, 3), 0)
