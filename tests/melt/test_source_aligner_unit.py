@@ -243,6 +243,25 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
 
         self.assertIsNone(effective_fps)
 
+    def test_shared_origin_is_not_quantized_to_the_frame_grid(self):
+        aligner = self._make_source_aligner()
+        base = VideoStreamRef("/tmp/base.mkv", 0, 0, None)
+        source = VideoStreamRef("/tmp/source.mkv", 0, 0, None)
+        frames = {0: {"frame_id": 0}, 9960: {"frame_id": 249}}
+        matching = _global_linear_matching([(0, 0), (9960, 9960)])._replace(
+            lhs_all_frames=frames, rhs_all_frames=frames,
+        )
+
+        def probe(path, **_kwargs):
+            return {"streams": [{
+                "index": 0, "codec_type": "video", "duration": "10",
+                "start_time": "3.123" if path == base.path else "3.138",
+            }]}
+
+        with patch.object(video_utils, "get_video_full_info", side_effect=probe):
+            plan = aligner._plan_audio(base, source, matching)
+        self.assertEqual(plan.unscaled_shift_ms, -15)
+
     def test_video_to_audio_timeline_accounts_for_rebased_video_and_delayed_audio(self):
         aligner = self._make_source_aligner()
         source_info = {

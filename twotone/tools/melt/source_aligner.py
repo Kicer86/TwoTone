@@ -158,6 +158,12 @@ class SourceAligner:
                 "patched_audio",
                 audio_stream.ffprobe_stream_index,
             )
+            # The output interval uses matcher coordinates. A probed audio
+            # end is absolute, whereas the planned video length is a span.
+            lhs_span = matching.lhs_frame_span
+            output_end = base_duration + (lhs_span.first_ms if lhs_span else 0)
+            if strategy == AudioStrategy.UNSCALED and base_audio_end is not None:
+                output_end = base_audio_end - self._mapping_to_video_ms(base_video, lhs_span)
             request = self._create_audio_patch_request(
                 mwd,
                 base_video,
@@ -169,11 +175,7 @@ class SourceAligner:
                 base_duration,
                 matching=matching,
                 fill_gaps_from_base=self.fill_audio_gaps,
-                output_end_ms=(
-                    base_audio_end
-                    if strategy == AudioStrategy.UNSCALED and base_audio_end is not None
-                    else base_duration
-                ),
+                output_end_ms=output_end,
             )
             result = self.audio_patcher.execute(request)
             self.logger.info("  Desired audio start: %d ms", result.timeline_start_ms)

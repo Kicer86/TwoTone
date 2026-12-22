@@ -57,6 +57,20 @@ class AudioStrategyPlanTest(unittest.TestCase):
         self.assertEqual(plan.strategy, AudioStrategy.UNSCALED)
         self.assertEqual(plan.unscaled_shift_ms, 0)
 
+    def test_resampled_video_start_is_not_a_shared_audio_offset(self):
+        # The 23 fps conversion starts at 11/23 s after removing a 0.5 s
+        # black lead-in. These are observed pairs from fd00/fd05.
+        pairs = [(515, 478), (11625, 11608), (13458, 13435), (22125, 22087),
+                 (24083, 24043), (27375, 27348), (37875, 37869), (42541, 42521),
+                 (53625, 53608), (56708, 56695), (58875, 58869), (62795, 62782)]
+        matching = _matching(pairs, MappingRelation.GLOBAL_LINEAR)._replace(
+            lhs_all_frames={0: {"frame_id": 0}, 63250: {"frame_id": 1518}},
+            rhs_all_frames={478: {"frame_id": 0}, 62782: {"frame_id": 1433}},
+            rhs_fps=23.0,
+        )
+        plan = audio_strategy.plan_audio(matching, tempo_ratio=24 / 23, stream_bias_ms=0)
+        self.assertEqual(plan.unscaled_shift_ms, 0)
+
     def test_global_time_scale_plan_uses_strict_mapping(self):
         # A real 0.96 speed change.  The duplicate rhs observation collapses
         # to its latest lhs before the trim ranges are derived.

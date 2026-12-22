@@ -47,16 +47,22 @@ def plan_audio(
     """
     strategy = choose_strategy(matching, tempo_ratio)
     if strategy == AudioStrategy.UNSCALED:
-        return AudioPlan(
-            strategy,
-            matching.mapping,
-            unscaled_shift_ms=unscaled_timeline_shift_ms(
+        # Keep an off-grid origin exactly when all observations agree
+        # with it. A resampled first frame alone cannot establish that
+        # shift, so measure noisy offsets in stream space as usual.
+        lhs, rhs = matching.lhs_frame_span, matching.rhs_frame_span
+        if lhs and rhs and all(
+            left - lhs.first_ms == right - rhs.first_ms for left, right in matching.mapping
+        ):
+            shift = lhs.first_ms - rhs.first_ms + stream_bias_ms
+        else:
+            shift = unscaled_timeline_shift_ms(
                 matching.mapping,
                 matching.lhs_fps,
                 stream_bias_ms=stream_bias_ms,
                 rhs_fps=matching.rhs_fps,
-            ),
-        )
+            )
+        return AudioPlan(strategy, matching.mapping, unscaled_shift_ms=shift)
 
     return AudioPlan(strategy, matching_analysis.strict_mapping(matching.mapping))
 
