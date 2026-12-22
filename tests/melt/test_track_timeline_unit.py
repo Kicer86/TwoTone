@@ -137,7 +137,7 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
                 {
                     "codec_type": "audio",
                     "index": 1,
-                    "codec_name": "aac",
+                    "codec_name": "aac", "channels": 2,
                     "initial_padding": 1024,
                     "sample_rate": "48000",
                     "start_time": stream_start,
@@ -152,9 +152,9 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
         with patch.object(video_utils, "get_video_full_info", return_value=source_info), \
              patch.object(timeline, "aac_priming_exposed", return_value=priming_exposed), \
              patch.object(timeline, "audio_coverage", return_value=AudioCoverage(48000, 1024, 480000000, None)), \
+             patch.object(timeline, "_publish_flac"), \
              patch.object(process_utils, "start_process", side_effect=fake_start_process), \
-             patch.object(process_utils, "raise_on_error", lambda result: None), \
-             patch.object(os.path, "exists", return_value=False):
+             patch.object(process_utils, "raise_on_error", lambda result: None):
             timeline.decode_audio_stream_to_flac(
                 AudioStreamRef("/tmp/source.mkv", 1, 1, None),
                 "/tmp/output.flac",
@@ -184,7 +184,7 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
             "streams": [{
                 "codec_type": "audio",
                 "index": 1,
-                "codec_name": "aac",
+                "codec_name": "aac", "channels": 2,
                 "sample_rate": "48000",
                 "start_time": "0.478000",
             }],
@@ -197,6 +197,7 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
         with patch.object(video_utils, "get_video_full_info", return_value=source_info), \
              patch.object(timeline, "aac_priming_exposed", return_value=False), \
              patch.object(timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
+             patch.object(timeline, "_publish_flac"), \
              patch.object(process_utils, "start_process", side_effect=fake_start_process), \
              patch.object(process_utils, "raise_on_error", lambda result: None):
             timeline.decode_audio_stream_to_flac(
@@ -219,7 +220,7 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
         calls = []
         source_info = {
             "streams": [
-                {"codec_type": "audio", "index": 2, "codec_name": "flac", "sample_rate": "44100"},
+                {"codec_type": "audio", "index": 2, "codec_name": "flac", "channels": 2, "sample_rate": "44100"},
             ],
         }
 
@@ -229,6 +230,7 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
 
         with patch.object(video_utils, "get_video_full_info", return_value=source_info), \
              patch.object(timeline, "audio_coverage", return_value=AudioCoverage(44100, 0, 480000000, None)), \
+             patch.object(timeline, "_publish_flac"), \
              patch.object(process_utils, "start_process", side_effect=fake_start_process), \
              patch.object(process_utils, "raise_on_error", lambda result: None):
             timeline.decode_audio_stream_to_flac(
@@ -389,6 +391,42 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
             RuntimeError, "audio PTS discontinuity at index 25 after 48000 samples",
         ):
             timeline.decode_audio_stream_to_flac(ref, path + ".flac")
+
+    def test_prepare_only_publishes_verified_audio(self):
+        timeline = self._make_track_timeline()
+        path = os.path.join(timeline.workspace.root, "input.flac")
+        run_ffmpeg(["-f", "lavfi", "-i", "sine=r=48000:d=1", "-ac", "2", path], expected_path=path)
+        ref = AudioStreamRef(path, 0, 0, None)
+        output = path + ".flac"
+        timeline.audio_coverage(path, 0)
+        with patch("shutil.disk_usage", return_value=Mock(free=0)), self.assertRaisesRegex(RuntimeError, "space"):
+            timeline.decode_audio_stream_to_flac(ref, output)
+        self.assertFalse(os.path.exists(output))
+        probe = video_utils.get_video_full_info
+        for key, wrong in [("duration_ts", 47999), ("channel_layout", "mono"), ("sample_fmt", "s16"),
+                           ("sample_rate", "44100"), ("start_pts", 1), ("bits_per_raw_sample", "8")]:
+            def altered(file, **kwargs):
+                info = probe(file, **kwargs)
+                info["streams"][0][key] = wrong
+                return info
+
+            with self.subTest(key=key), patch.object(video_utils, "get_video_full_info", side_effect=altered), \
+                 self.assertRaisesRegex(RuntimeError, "samples .*48000"):
+                timeline.decode_audio_stream_to_flac(ref, output)
+            self.assertEqual(os.listdir(timeline.workspace.root), ["input.flac"])
+
+    def test_interruption_discards_staged_flac(self):
+        timeline = self._make_track_timeline()
+        path = os.path.join(timeline.workspace.root, "input.wav")
+        run_ffmpeg(["-f", "lavfi", "-i", "sine=r=48000:d=1", path], expected_path=path)
+        ref = AudioStreamRef(path, 0, 0, None)
+        timeline.audio_coverage(path, 0)
+        session = Mock()
+        session.interruption.check_for_stop.side_effect = [None, SystemExit]
+        timeline.media_analysis = session
+        with self.assertRaises(SystemExit):
+            timeline.decode_audio_stream_to_flac(ref, path + ".flac")
+        self.assertEqual(os.listdir(timeline.workspace.root), ["input.wav"])
 
     def test_mp4_edit_and_packet_skip_apply_once(self):
         timeline = self._make_track_timeline()

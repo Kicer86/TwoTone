@@ -119,6 +119,7 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
                  patch.object(process_utils, 'raise_on_error', side_effect=fake_raise_on_error), \
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
                  patch.object(patcher.timeline, "audio_coverage", return_value=AudioCoverage(source_sample_rate, 0, 480000000, None)), \
+                 patch.object(patcher.timeline, "_publish_flac"), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 self._execute_global_time_scale(
                     patcher,
@@ -430,7 +431,7 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         source_full_info = {
             "streams": [
                 {"codec_type": "video", "index": 0, "codec_name": "h264"},
-                {"codec_type": "audio", "index": 1, "codec_name": "aac", "start_time": "0.471000"},
+                {"codec_type": "audio", "index": 1, "codec_name": "aac", "channels": 2, "start_time": "0.471000"},
             ]
         }
 
@@ -443,6 +444,7 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             return source_full_info
 
         with patch.object(patcher.timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
+             patch.object(patcher.timeline, "_publish_flac"), \
              patch.object(video_utils, "get_video_full_info", side_effect=fake_full_info), \
              patch.object(process_utils, "start_process", side_effect=fake_start_process), \
              patch.object(process_utils, "raise_on_error", lambda r: None):

@@ -36,6 +36,8 @@ analysis planned with; files generated during the run are probed directly.
 import json
 import logging
 import os
+import shutil
+import tempfile
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, Literal, Sequence
@@ -544,8 +546,25 @@ class TrackTimeline:
         if stop <= first:
             raise RuntimeError(f"{progress_source}: empty playable sample range")
 
-        adts_path = f"{output_path}.priming.aac" if strip_delay else None
-        try:
+        interval = f"{progress_source} samples [{first}, {stop})"
+        source_channels = stream.get("channels")
+        if not isinstance(source_channels, int) or source_channels <= 0:
+            raise RuntimeError(f"{interval}: unknown channel count")
+        channels, rate, sample_fmt = normalize_to or (source_channels, coverage.sample_rate, sample_fmt)
+        samples = Fraction((stop - first) * rate, coverage.sample_rate)
+        directory = os.path.dirname(output_path) or "."
+        # Estimate uncompressed PCM plus the full ADTS copy if priming must be stripped.
+        scratch = round(samples) * channels * (2 if sample_fmt == "s16" else 4) + 65536
+        if strip_delay:
+            scratch += coverage.sample_count * source_channels * 2
+        if self.media_analysis:
+            self.media_analysis.interruption.check_for_stop()
+        if shutil.disk_usage(directory).free < scratch:
+            raise RuntimeError(f"{interval}: insufficient scratch space (estimated {scratch} bytes)")
+
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            pending = os.path.join(staging, os.path.basename(output_path))
+            adts_path = os.path.join(staging, "priming.aac") if strip_delay else None
             if adts_path:
                 process_utils.raise_on_error(
                     process_utils.start_process("ffmpeg", [
@@ -555,21 +574,59 @@ class TrackTimeline:
                         progress_description=f"Extracting AAC bitstream from {progress_source}",
                         logger=logger)
                 )
+                if self.media_analysis:
+                    self.media_analysis.interruption.check_for_stop()
             args = ["-y", "-i", adts_path or stream_ref.path, "-map", "0:a:0" if adts_path else source_map]
             args += ["-filter:a", f"atrim=start_sample={first}:end_sample={stop},asetpts=PTS-STARTPTS"]
             if normalize_to is not None:
-                output_channels, output_sample_rate, sample_fmt = normalize_to
-                args += ["-ac", str(output_channels), "-ar", str(output_sample_rate)]
-            args += ["-sample_fmt", sample_fmt, "-c:a", "flac", output_path]
+                args += ["-ac", str(channels), "-ar", str(rate)]
+            args += ["-sample_fmt", sample_fmt, "-c:a", "flac", pending]
             process_utils.raise_on_error(process_utils.start_process(
                 "ffmpeg", args, show_progress=True,
                 progress_description=f"Decoding {progress_source}: {source_codec} -> FLAC",
                 logger=logger,
             ))
-        finally:
-            if adts_path and not self.workspace.keep and os.path.exists(adts_path):
-                os.remove(adts_path)
+            if self.media_analysis:
+                self.media_analysis.interruption.check_for_stop()
+            layout = stream.get("channel_layout") if channels == source_channels else None
+            # s32 is also the decoder container for 24-bit FLAC. Check the
+            # stored precision separately when the input declares it.
+            precision = str(stream.get("bits_per_raw_sample") or stream.get("bits_per_sample") or 0)
+            bits = int(precision) if precision.isdigit() else 0
+            minimum_bits = 16 if sample_fmt == "s16" else max(24, bits)
+            self._publish_flac(pending, output_path, interval, samples, channels, rate, sample_fmt, layout, minimum_bits)
         return stop - first
+
+    def _publish_flac(
+        self, path: str, output_path: str, interval: str, samples: Fraction, channels: int, rate: int,
+        sample_fmt: str, layout: str | None, minimum_bits: int,
+    ) -> None:
+        try:
+            streams = video_utils.get_video_full_info(path, logger=self.logger).get("streams", [])
+        except RuntimeError as error:
+            raise RuntimeError(f"{interval}: could not verify prepared FLAC: {error}") from error
+        audio = streams[0] if len(streams) == 1 else {}
+        # FLAC STREAMINFO reports exact sample counts. Resampling may round
+        # a fractional final sample in either direction.
+        if (
+            audio.get("codec_name") != "flac"
+            or audio.get("sample_fmt") != sample_fmt
+            or str(audio.get("bits_per_raw_sample")) not in ({"16"} if minimum_bits == 16 else {"24", "32"})
+            or int(audio["bits_per_raw_sample"]) < minimum_bits
+            or audio.get("channels") != channels
+            or (layout and layout != "unknown" and audio.get("channel_layout") != layout)
+            or audio.get("sample_rate") != str(rate)
+            or audio.get("time_base") != f"1/{rate}"
+            or audio.get("start_pts", 0) != 0 or self.stream_start_offset_ms(audio) != 0
+            or not isinstance(audio.get("duration_ts"), int)
+            or abs(audio["duration_ts"] - samples) >= 1
+        ):
+            raise RuntimeError(
+                f"{interval}: expected zero-based FLAC with {samples} samples at {rate} Hz, "
+                f"{channels} channels ({layout}), {sample_fmt} with at least {minimum_bits} bits. Got {audio}"
+            )
+
+        os.replace(path, output_path)
 
     def audio_mkvmerge_normalization_reason(self, stream_ref: AudioStreamRef) -> str | None:
         """Describe why direct mkvmerge passthrough would change AAC timing.
