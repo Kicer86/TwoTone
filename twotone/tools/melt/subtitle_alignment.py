@@ -151,7 +151,8 @@ class SubtitleAlignment:
                 process_utils.start_process(
                     "ffmpeg",
                     [
-                        "-y",
+                        # Retime source-clock cues, as with mkvextract.
+                        "-y", "-copyts",
                         "-i", subtitle_stream.path,
                         "-map", f"0:{subtitle_stream.ffprobe_stream_index}",
                         "-c:s", "ass",

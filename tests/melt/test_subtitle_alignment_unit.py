@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import pysubs2
+from parameterized import parameterized
 from common import run_ffmpeg, write_srt_subtitle
 
 from melt.helpers import MeltComponentFactories
@@ -100,12 +101,13 @@ class SubtitleAlignmentUnitTest(MeltComponentFactories, unittest.TestCase):
                 subtitle,
             )
 
-    def test_align_subtitle_extracts_text_track_from_mp4(self):
+    @parameterized.expand([(0,), (3000,)])
+    def test_align_subtitle_extracts_text_track_from_mp4(self, origin_ms):
         aligner = self._make_source_aligner()
         with tempfile.TemporaryDirectory() as tmpdir:
             subtitle_path = os.path.join(tmpdir, "source.srt")
             source_path = os.path.join(tmpdir, "source.mp4")
-            write_srt_subtitle(subtitle_path, [(1000, 2000, "Line")])
+            write_srt_subtitle(subtitle_path, [(origin_ms + 1000, origin_ms + 2000, "Line")])
             run_ffmpeg(
                 [
                     "-y",
@@ -114,9 +116,10 @@ class SubtitleAlignmentUnitTest(MeltComponentFactories, unittest.TestCase):
                     "-i", subtitle_path,
                     "-map", "0:v:0",
                     "-map", "1:s:0",
+                    "-vf", f"setpts=PTS+{origin_ms / 1000}/TB", "-fps_mode", "passthrough",
                     "-c:v", "mpeg4",
                     "-c:s", "mov_text",
-                    "-t", "5",
+                    "-t", str(5 + origin_ms / 1000),
                     source_path,
                 ],
                 expected_path=source_path,
@@ -146,7 +149,7 @@ class SubtitleAlignmentUnitTest(MeltComponentFactories, unittest.TestCase):
                 files_details=details,
             )
             group.aligned_sources[source_path] = matching
-            with patch.object(aligner, "_mapping_to_video_ms", return_value=0):
+            with patch.object(aligner, "_mapping_to_video_ms", side_effect=[origin_ms, 0]):
                 output_stream, _metadata = aligner.align_subtitle(
                     group,
                     SubtitleStreamRef(source_path, 1, 1, "pol"),
