@@ -168,6 +168,14 @@ class MeltPerformer:
                 self.audio_patcher.reset_cache()
                 files_details = group.files_details
 
+                preparation = group.preparation
+                if preparation and preparation.pending_aac_priming:
+                    self.timeline.set_input_file_ids(file_ids)
+                    preparation = self.timeline.plan_preparation(
+                        video_streams, audio_streams, subtitle_streams, set(group.alignment_paths), group.chapter_source,
+                        resolve_priming=True,
+                    )
+
                 with self.workspace.staging_for(output) as staged_output:
                     # Convert streams to unified list (and patch audios if needed)
                     prepared_streams = self._prepare_stream_entries(
@@ -178,7 +186,7 @@ class MeltPerformer:
                         file_ids,
                         files_details,
                         alignment_paths=group.alignment_paths,
-                        preparation=group.preparation,
+                        preparation=preparation,
                         context_label=f"{group_label.lower()} #{group_number}",
                     )
 
@@ -206,8 +214,8 @@ class MeltPerformer:
                     embedded_chapters = None
                     chapter_shift = 0
                     if group.chapter_source:
-                        if group.preparation:
-                            chapter_shift = group.preparation.clocks[group.chapter_source].to_output(0)
+                        if preparation:
+                            chapter_shift = preparation.clocks[group.chapter_source].to_output(0)
                         if mkvmerge_preserves_start(group.chapter_source):
                             chapters_file = self._extract_chapters(group.chapter_source)
                         else:
@@ -245,8 +253,8 @@ class MeltPerformer:
                             stream.stream_type for stream in streams_list_sorted
                         ),
                         expected_duration_ms=expected_duration_ms,
-                        expected_start_ms=group.preparation.clocks[video_streams[0].path].output_start_ms
-                        if video_streams and group.preparation else None,
+                        expected_start_ms=preparation.clocks[video_streams[0].path].output_start_ms
+                        if video_streams and preparation else None,
                         logger=self.logger,
                     )
                     staged_output.commit()
@@ -481,20 +489,16 @@ class MeltPerformer:
                 decision = decisions.get(audio_stream) if preparation else self.timeline.audio_preparation(
                     audio_stream, base_video.path, base_output_end_ms,
                 )
+                desired_start_ms = self.timeline.audio_content_start_ms(
+                    self.timeline.audio_stream_info(audio_stream), path,
+                )
                 if decision and decision.operation == "normalize":
-                    desired_start_ms = self.timeline.audio_content_start_ms(
-                        self.timeline.audio_stream_info(audio_stream), path,
-                    )
                     self.logger.info(
                         "Preparing audio track #%d from file #%d for muxing: %s.",
                         audio_stream.mkvmerge_track_id, group.file_ids[path], decision.reason,
                     )
                     output_stream = self.audio_patcher.prepare_normalized_unscaled_audio(
                         audio_stream, desired_end_ms=decision.trim_end_ms,
-                    )
-                else:
-                    desired_start_ms = self.timeline.source_stream_start_offset_ms(
-                        path, "audio", audio_stream.ffprobe_stream_index,
                     )
 
             entries.append(self._stream_entry("audio", output_stream, desired_start_ms))

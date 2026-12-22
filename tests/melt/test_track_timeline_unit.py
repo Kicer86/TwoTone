@@ -11,7 +11,7 @@ from common import run_ffmpeg
 from parameterized import parameterized
 
 from melt.helpers import MeltComponentFactories, _FAKE_PROCESS_OK
-from twotone.tools.melt.melt_common import AudioStreamRef
+from twotone.tools.melt.melt_common import AudioStreamRef, VideoStreamRef
 from twotone.tools.melt.track_timeline import AudioCoverage, TrackTimeline
 from twotone.tools.utils import media_analysis, process_utils, video_utils
 from twotone.tools.utils.files_utils import Workspace
@@ -293,6 +293,32 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
         with patch.object(video_utils, "get_video_full_info", side_effect=fake_full_info):
             self.assertEqual(timeline.source_stream_end_offset_ms("/tmp/source.mp4", "video", 0), 62832)
             self.assertEqual(timeline.source_stream_end_offset_ms("/tmp/source.mkv", "video", 0), 62832)
+
+    @parameterized.expand([("exposed", -21, True), ("absorbed", 0, False)])
+    def test_matroska_priming_is_not_a_leading_gap_or_a_mux_shift(self, _case, start, exposed):
+        timeline = self._make_track_timeline()
+        path = "base.mkv"
+        info = {
+            "format": {"start_time": str(start / 1000)},
+            "streams": [
+                {"codec_type": "video", "index": 0, "start_time": "0"},
+                {"codec_type": "audio", "index": 1, "codec_name": "aac", "initial_padding": 1024,
+                 "sample_rate": "48000", "start_time": str(start / 1000)},
+            ],
+        }
+        video = VideoStreamRef(path, 0, 0, None)
+        audio = AudioStreamRef(path, 1, 1, "eng")
+        with patch.object(video_utils, "get_video_full_info", return_value=info), \
+             patch.object(timeline, "aac_priming_exposed", return_value=exposed) as probe:
+            preview = timeline.plan_preparation([video], [audio], [], set(), None)
+            self.assertTrue(preview.pending_aac_priming)
+            probe.assert_not_called()
+            self.assertIsNone(timeline.track_sync_offset_ms("normalized.mka", "audio", 1, 0))
+            for tracks in ([audio], []):
+                plan = timeline.plan_preparation([video], tracks, [], set(), None, resolve_priming=True)
+                self.assertFalse(plan.pending_aac_priming)
+                self.assertEqual(plan.clocks[path].output_start_ms, 0)
+                self.assertEqual(plan.native_sync_ms[path], 0)
 
     def test_track_sync_offset_compensates_for_mkvmerge_input_start(self):
         timeline = self._make_track_timeline()

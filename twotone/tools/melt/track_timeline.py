@@ -18,6 +18,10 @@ original timestamps and CodecDelay and does not enter this flow:
 - ``aac_priming_exposed`` detects the running build's convention once per run.
 - ``audio_content_start_ms`` returns a stream's true content start,
   independent of that convention.
+- Planning and mkvmerge use the first playable sample, including for
+  generated Matroska tracks. A negative probe timestamp caused solely by
+  CodecDelay does not shift the video or move the whole group. Plans that
+  need the build probe are resolved after confirmation.
 - ``decode_audio_stream_to_flac`` decodes audio with the priming removed
   deterministically (via an ADTS remux that strips the CodecDelay signalling),
   so every downstream step works in a priming-free FLAC domain and AAC is
@@ -85,6 +89,7 @@ class PreparationPlan:
     clocks: dict[str, FileClock]
     streams: tuple[StreamPreparation, ...]
     native_sync_ms: dict[str, int]
+    pending_aac_priming: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,13 +183,30 @@ class TrackTimeline:
         subtitles: Sequence[SubtitleStreamRef],
         alignment_paths: set[str],
         chapter_source: str | None,
+        *,
+        resolve_priming: bool = False,
     ) -> PreparationPlan:
-        """Metadata only. No convention probe or derivative before confirmation."""
+        """Plan from metadata. Resolve any pending AAC delay only at execution."""
         base = video[0]
         selected: list[VideoStreamRef | AudioStreamRef | SubtitleStreamRef] = [*video, *audio, *subtitles]
         paths = {ref.path for ref in selected}
         if chapter_source:
             paths.add(chapter_source)
+        pending_priming = False
+
+        def presentation_start(path: str, stream: dict[str, Any] | None) -> int | None:
+            nonlocal pending_priming
+            start = self._start_ms(stream)
+            if (
+                start is not None and stream and stream.get("codec_name") == "aac"
+                and stream.get("initial_padding") and mkvmerge_preserves_start(path)
+            ):
+                if resolve_priming:
+                    start = self.audio_content_start_ms(stream, path)
+                else:
+                    pending_priming = True
+            return start
+
         origins: dict[str, int] = {}
         unknown = set()
         for path in paths:
@@ -214,7 +236,7 @@ class TrackTimeline:
                 if ref.path in alignment_paths:
                     continue
                 stream = self.stream_info(ref.path, kind, ref.ffprobe_stream_index)
-                start = self._start_ms(stream)
+                start = presentation_start(ref.path, stream)
                 if start is not None:
                     starts[ref.path, ref.ffprobe_stream_index] = start
                     # mov_text can have a zero-based empty sample before
@@ -254,8 +276,15 @@ class TrackTimeline:
             if step.operation not in ("direct", "shift"):
                 continue
             path = step.original.path
-            if mkvmerge_preserves_start(path):
-                start = self._start_ms(self.media_info(path).get("format"))
+            if mkvmerge_preserves_start(path) and path not in native_origins:
+                info = self.media_info(path)
+                start = self._start_ms(info.get("format"))
+                if start is not None and start < 0:
+                    # ffprobe may include CodecDelay in the container minimum.
+                    # mkvmerge sees the actual first block, even for omitted tracks.
+                    streams = info.get("streams", [])
+                    if any(self._start_ms(s) == start for s in streams):
+                        start = min(t for s in streams if (t := presentation_start(path, s)) is not None)
                 native_origins[path] = min(0, start or 0)
             elif path.lower().endswith((".mp4", ".mov", ".m4v")):
                 start = starts.get((path, step.original.ffprobe_stream_index))
@@ -264,6 +293,7 @@ class TrackTimeline:
         return PreparationPlan(
             clocks, tuple(steps),
             {path: clocks[path].to_output(start) for path, start in native_origins.items()},
+            pending_priming,
         )
 
     def audio_preparation(
@@ -421,6 +451,8 @@ class TrackTimeline:
         ffprobe_stream_index: int,
     ) -> int:
         if mkvmerge_preserves_start(path):
+            if stream_type == "audio":
+                return self.audio_content_start_ms(self.stream_info(path, stream_type, ffprobe_stream_index), path)
             return self.source_stream_start_offset_ms(path, stream_type, ffprobe_stream_index)
         return 0
 

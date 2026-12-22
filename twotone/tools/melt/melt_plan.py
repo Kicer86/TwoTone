@@ -217,6 +217,8 @@ class MeltPlan:
 
                 self._render_group_streams(logger, group, prefix)
                 if group.preparation:
+                    if group.preparation.pending_aac_priming:
+                        logger.info("%sProvisional offsets pending AAC encoder delay verification.", prefix)
                     for step in group.preparation.streams:
                         ref = step.original
                         clock = group.preparation.clocks[ref.path]
