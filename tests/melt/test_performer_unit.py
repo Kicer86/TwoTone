@@ -830,17 +830,21 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             "-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "aac", path,
         ], expected_path=path)
         result, _ = self._mux_timed_tracks(performer, base, path)
-        start = performer.timeline.audio_content_start_ms(performer.timeline.stream_info(result, "audio", 1))
+        # Pair raw decoder samples with their raw PTS. On exposing builds
+        # those samples still include the output AAC encoder delay.
+        start = performer.timeline.source_stream_start_offset_ms(result, "audio", 1)
         picture = performer.timeline.source_stream_start_offset_ms(result, "video", 0)
-        # Positive MP4 edits may leave an unsignalled AAC access unit
-        # before the first event. Preserve those samples as presented.
-        original_start = performer.timeline.source_stream_start_offset_ms(path, "audio", 1)
+        # MP4 edits can retain an unsignalled access unit before the impulse.
+        # Matroska CodecDelay does not move the first playable sample.
+        original_start = (audio_start * 1000 if extension == "mkv" else
+                          performer.timeline.source_stream_start_offset_ms(path, "audio", 1))
         self.assertEqual(picture, max(0, video_start * 1000 - original_start))
         samples = array("h", subprocess.check_output([
             "ffmpeg", "-v", "error", "-i", result, "-map", "0:a", "-f", "s16le", "-",
         ]))
         for expected in (4800, 60000):
-            peak = max(range(expected - 1500, expected + 1500), key=lambda i: abs(samples[i]))
+            center = expected + ((audio_start - video_start) * 1000 + picture - start) * 48
+            peak = max(range(center - 1500, center + 1500), key=lambda i: abs(samples[i]))
             self.assertGreater(abs(samples[peak]), 1000)
             self.assertAlmostEqual((start - picture) * 48 + peak,
                                    (audio_start - video_start) * 48000 + expected, delta=48)

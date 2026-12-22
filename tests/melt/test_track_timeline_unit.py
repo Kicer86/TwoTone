@@ -533,22 +533,38 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
             "-f", "lavfi", "-i", "aevalsrc=eq(n\\,4800)+eq(n\\,60000):s=48000:d=1.315",
             "-filter_complex", f"[0:v]setpts=PTS+{video_start}/TB[v];[1:a]asetpts=PTS+{audio_start}/TB[a]",
             "-map", "[v]", "-map", "[a]", "-fps_mode", "passthrough",
-            "-c:v", "libx264", "-c:a", "aac", path,
+            # Keep edit-list offsets sample-exact even with older MP4 muxers.
+            "-c:v", "libx264", "-c:a", "aac",
+            *(["-movie_timescale", "48000"] if extension == "mp4" else []), path,
         ], expected_path=path)
         ref = AudioStreamRef(path, 1, 1, None)
         timeline.decode_audio_stream_to_flac(ref, decoded)
         samples = array("h", subprocess.check_output([
             "ffmpeg", "-v", "error", "-i", decoded, "-f", "s16le", "-",
         ]))
-        start = timeline.audio_content_start_ms(timeline.audio_stream_info(ref))
+        start = timeline.audio_content_start_ms(timeline.audio_stream_info(ref), path)
         for expected in (4800, 60000):
             peak = max(range(expected - 1500, expected + 1500), key=lambda i: abs(samples[i]))
             self.assertGreater(abs(samples[peak]), 1000)
             self.assertAlmostEqual((start - video_start * 1000) * 48 + peak,
                                    (audio_start - video_start) * 48000 + expected, delta=24)
-        if extension == "mkv":
-            self.assertEqual(len(samples), 63120)
         self.assertEqual(timeline.audio_coverage(path, 1).sample_count, len(samples))
+        if extension == "mkv":
+            # Older Matroska muxers omit DiscardPadding. Check the full
+            # packet span independently, then request the exact source end.
+            packets = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets",
+                "-show_entries", "packet=pts:packet_side_data=discard_padding", "-of", "json", path,
+            ]))["packets"]
+            discard = sum(side.get("discard_padding", 0) for side in packets[-1].get("side_data_list", []))
+            self.assertEqual(len(samples), (len(packets) - 1) * 1024 - discard)
+            if discard:
+                self.assertEqual(len(samples), 63120)
+            else:
+                self.assertEqual(len(samples), 63488)
+            trimmed = decoded + ".trimmed.flac"
+            timeline.decode_audio_stream_to_flac(ref, trimmed, trim_end_ms=audio_start * 1000 + 1315)
+            self.assertEqual(timeline.audio_coverage(trimmed, 0).sample_count, 63120)
 
 
 if __name__ == "__main__":
