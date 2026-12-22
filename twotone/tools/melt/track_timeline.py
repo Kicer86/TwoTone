@@ -360,9 +360,8 @@ class TrackTimeline:
         trim_end_ms: int | None = None,
         normalize_to: tuple[int, int, str] | None = None,
         logger: logging.Logger | None = None,
-    ) -> None:
-        """Decode one selected audio stream to FLAC with the lossy-codec
-        encoder-delay priming removed deterministically across all ffmpeg builds.
+    ) -> int:
+        """Decode to FLAC and return the input sample count before resampling.
 
         When the source carries CodecDelay priming we strip that signalling by
         remuxing the AAC bitstream to ADTS (which has no priming metadata), decode
@@ -380,66 +379,44 @@ class TrackTimeline:
         """
         stream = self.audio_stream_info(stream_ref) or {}
         codec = stream.get("codec_name")
-        try:
-            init_pad = int(stream.get("initial_padding") or 0)
-        except (TypeError, ValueError):
-            init_pad = 0
-        try:
-            sample_rate = int(stream.get("sample_rate") or 0)
-        except (TypeError, ValueError):
-            sample_rate = 0
         progress_source = self.audio_source_description(stream_ref)
         source_codec = codec.upper() if codec else "audio"
         source_map = f"0:{stream_ref.ffprobe_stream_index}"
+        coverage = self.audio_coverage(stream_ref.path, stream_ref.ffprobe_stream_index)
 
-        prime_offset_s = 0.0
-        # Keep the public trim arguments on the source-stream timeline, then
-        # move them into the decoded-content timeline here.  This must apply
-        # to every codec, not only the AAC-to-ADTS priming path below.
-        window_anchor_ms = self.audio_content_start_ms(stream)
-        input_path = stream_ref.path
-        input_map = source_map
-        adts_path: str | None = None
-        if codec == "aac" and init_pad > 0 and sample_rate > 0:
-            adts_path = f"{output_path}.priming.aac"
-            process_utils.raise_on_error(
-                process_utils.start_process("ffmpeg", [
-                    "-y", "-i", stream_ref.path, "-map", source_map,
-                    "-c:a", "copy", "-f", "adts", adts_path,
-                ], show_progress=True,
-                    progress_description=f"Extracting AAC bitstream from {progress_source}",
-                    logger=logger)
-            )
-            input_path = adts_path
-            input_map = "0:a:0"  # the remuxed ADTS file carries only the selected stream
-            prime_offset_s = init_pad / sample_rate
-            # ADTS carries no container timestamps, so the decoded frames start at 0
-            # instead of the source's content start.  ``window_anchor_ms`` above
-            # already uses that same priming-independent content start for every
-            # decode path.
+        # Native decoding consumes MP4 edits. ADTS exposes the complete
+        # packet payload, including both CodecDelay and trailing padding.
+        matroska = mkvmerge_preserves_start(stream_ref.path)
+        strip_delay = matroska and codec == "aac" and coverage.first > 0
+        anchor = self.audio_content_start_ms(stream, stream_ref.path)
+        first = coverage.first if strip_delay else 0
+        stop = first + coverage.sample_count
+        if trim_end_ms is not None:
+            stop = min(stop, first + round((trim_end_ms - anchor) * coverage.sample_rate / 1000))
+        if coverage.progression_error and (trim_end_ms is None or stop - first > coverage.continuous_samples):
+            raise RuntimeError(f"{progress_source}: {coverage.progression_error}")
+        if trim_start_ms is not None:
+            first += max(0, round((trim_start_ms - anchor) * coverage.sample_rate / 1000))
+        if stop <= first:
+            raise RuntimeError(f"{progress_source}: empty playable sample range")
 
-        # Containers such as MP4/MOV can preserve a positive audio-frame PTS
-        # even though the trim window above is relative to content.  Rebase
-        # before cutting so ``atrim`` always sees that same zero-based content
-        # timeline.  Rebase again afterwards because a selected window must
-        # itself start at zero for downstream patching.
-        filters = ["asetpts=PTS-STARTPTS"]
-        if prime_offset_s or trim_start_ms is not None or trim_end_ms is not None:
-            start_s = prime_offset_s + max(0, (trim_start_ms or 0) - window_anchor_ms) / 1000
-            atrim = f"atrim=start={start_s:.6f}"
-            if trim_end_ms is not None:
-                end_s = prime_offset_s + max(0, trim_end_ms - window_anchor_ms) / 1000
-                atrim += f":end={end_s:.6f}"
-            filters.append(atrim)
-            filters.append("asetpts=PTS-STARTPTS")
-
-        args = ["-y", "-i", input_path, "-map", input_map]
-        args += ["-filter:a", ",".join(filters)]
-        if normalize_to is not None:
-            output_channels, output_sample_rate, sample_fmt = normalize_to
-            args += ["-ac", str(output_channels), "-ar", str(output_sample_rate)]
-        args += ["-sample_fmt", sample_fmt, "-c:a", "flac", output_path]
+        adts_path = f"{output_path}.priming.aac" if strip_delay else None
         try:
+            if adts_path:
+                process_utils.raise_on_error(
+                    process_utils.start_process("ffmpeg", [
+                        "-y", "-i", stream_ref.path, "-map", source_map,
+                        "-c:a", "copy", "-f", "adts", adts_path,
+                    ], show_progress=True,
+                        progress_description=f"Extracting AAC bitstream from {progress_source}",
+                        logger=logger)
+                )
+            args = ["-y", "-i", adts_path or stream_ref.path, "-map", "0:a:0" if adts_path else source_map]
+            args += ["-filter:a", f"atrim=start_sample={first}:end_sample={stop},asetpts=PTS-STARTPTS"]
+            if normalize_to is not None:
+                output_channels, output_sample_rate, sample_fmt = normalize_to
+                args += ["-ac", str(output_channels), "-ar", str(output_sample_rate)]
+            args += ["-sample_fmt", sample_fmt, "-c:a", "flac", output_path]
             process_utils.raise_on_error(process_utils.start_process(
                 "ffmpeg", args, show_progress=True,
                 progress_description=f"Decoding {progress_source}: {source_codec} -> FLAC",
@@ -448,6 +425,7 @@ class TrackTimeline:
         finally:
             if adts_path and not self.workspace.keep and os.path.exists(adts_path):
                 os.remove(adts_path)
+        return stop - first
 
     def audio_mkvmerge_normalization_reason(self, stream_ref: AudioStreamRef) -> str | None:
         """Describe why direct mkvmerge passthrough would change AAC timing.

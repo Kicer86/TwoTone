@@ -18,7 +18,7 @@ from twotone.tools.melt.audio_patcher import (
 from twotone.tools.melt.melt_common import AudioStreamRef, FrameSpan, VideoStreamRef
 from twotone.tools.melt.pair_matcher import MappingRelation, PairMatcher, SegmentsMappingResult
 from twotone.tools.melt.source_aligner import AlignmentGroup, SourceAligner
-from twotone.tools.melt.track_timeline import TrackTimeline
+from twotone.tools.melt.track_timeline import AudioCoverage, TrackTimeline
 from twotone.tools.tool import ToolRuntimeContext
 from twotone.tools.utils import (
     files_utils,
@@ -780,6 +780,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
                  patch.object(aligner.timeline, 'decoded_audio_duration_ms',
                               side_effect=lambda path, _index: fake_get_duration(path)), \
+                 patch.object(aligner.timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 returned_sync_offset = self._execute_global_time_scale(
                     aligner, wd, VideoStreamRef("/base.mkv", 0, 0, None),
@@ -821,7 +822,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
         self.assertLess(trim_call.index("-i"), trim_call.index("-filter:a"))
         trim_filter = trim_call[trim_call.index("-filter:a") + 1]
         self.assertIn(
-            f"atrim=start=0.000000:end={(seg2_end - audio_start_ms) / 1000:.6f}",
+            f"atrim=start_sample=0:end_sample={(seg2_end - audio_start_ms) * 48}",
             trim_filter,
         )
         self.assertIn("asetpts=PTS-STARTPTS", trim_filter)
@@ -859,6 +860,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
                  patch.object(aligner.timeline, 'decoded_audio_duration_ms',
                               side_effect=lambda path, _index: fake_get_duration(path)), \
+                 patch.object(aligner.timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 sync = self._execute_global_time_scale(
                     aligner, wd, VideoStreamRef("/base.mkv", 0, 0, None),
@@ -900,6 +902,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
                               side_effect=lambda t, a, **kw: _FAKE_PROCESS_OK), \
                  patch.object(process_utils, 'raise_on_error', lambda r: None), \
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
+                 patch.object(aligner.timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 with self.assertRaises(RuntimeError, msg="Should raise on start offset in fill-audio-gaps mode") as ctx:
                     self._execute_global_time_scale(

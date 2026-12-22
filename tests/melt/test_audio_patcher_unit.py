@@ -19,7 +19,7 @@ from twotone.tools.melt.audio_patcher import (
     segment_range,
 )
 from twotone.tools.melt.melt_common import AudioStreamRef
-from twotone.tools.melt.track_timeline import TrackTimeline
+from twotone.tools.melt.track_timeline import AudioCoverage, TrackTimeline
 from twotone.tools.utils import process_utils, video_utils
 
 
@@ -118,6 +118,7 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             with patch.object(process_utils, 'start_process', side_effect=fake_start_process), \
                  patch.object(process_utils, 'raise_on_error', side_effect=fake_raise_on_error), \
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
+                 patch.object(patcher.timeline, "audio_coverage", return_value=AudioCoverage(source_sample_rate, 0, 480000000, None)), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 self._execute_global_time_scale(
                     patcher,
@@ -168,11 +169,11 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
 
         head_calls = [s for s in ffmpeg_args_strs if "head" in s and "atrim=" in s]
         self.assertGreaterEqual(len(head_calls), 1, "Head segment should be extracted")
-        self.assertIn("end=2.000000", head_calls[0])
+        self.assertIn("start_sample=0:end_sample=96000", head_calls[0])
 
         tail_calls = [s for s in ffmpeg_args_strs if "tail" in s and "atrim=" in s]
         self.assertGreaterEqual(len(tail_calls), 1, "Tail segment should be extracted")
-        self.assertIn("start=8.000000", tail_calls[0])
+        self.assertIn("start_sample=384000:end_sample=480000", tail_calls[0])
 
     def test_patch_audio_constant_offset_no_head_when_at_start(self):
         """When matching starts at 0, no head should be extracted."""
@@ -308,7 +309,7 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         self.assertNotIn("copy", trim_call)
         self.assertIn("-filter:a", trim_call)
         trim_filter = trim_call[trim_call.index("-filter:a") + 1]
-        self.assertIn("atrim=start=0.500000:end=6.500000", trim_filter)
+        self.assertIn("atrim=start_sample=24000:end_sample=312000", trim_filter)
         self.assertIn("asetpts=PTS-STARTPTS", trim_filter)
 
         concat_calls = [a for a in ffmpeg_calls if "concat" in str(a)]
@@ -441,7 +442,8 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         def fake_full_info(path, logger=None):
             return source_full_info
 
-        with patch.object(video_utils, "get_video_full_info", side_effect=fake_full_info), \
+        with patch.object(patcher.timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
+             patch.object(video_utils, "get_video_full_info", side_effect=fake_full_info), \
              patch.object(process_utils, "start_process", side_effect=fake_start_process), \
              patch.object(process_utils, "raise_on_error", lambda r: None):
             prepared = patcher.prepare_normalized_unscaled_audio(
