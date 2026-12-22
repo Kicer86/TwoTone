@@ -36,6 +36,7 @@ analysis planned with; files generated during the run are probed directly.
 import json
 import logging
 import os
+from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any
 
@@ -54,6 +55,21 @@ def mkvmerge_preserves_start(path: str) -> bool:
     return os.path.splitext(path)[1].lower() in _MKVMERGE_PRESERVES_START_EXTENSIONS
 
 
+@dataclass(frozen=True)
+class AudioCoverage:
+    """Playable [first, stop) in packet samples for AAC-LC, decoded samples otherwise."""
+
+    sample_rate: int
+    first: int
+    stop: int
+    progression_error: str | None
+    continuous_samples: int = 0
+
+    @property
+    def sample_count(self) -> int:
+        return self.stop - self.first
+
+
 class TrackTimeline:
     """Run-scoped stream-timeline and AAC-priming service."""
 
@@ -68,6 +84,7 @@ class TrackTimeline:
         self.media_analysis = media_analysis
         self._media_info_cache: dict[str, dict[str, Any]] = {}
         self._stream_info_cache: dict[tuple[str, str, int], dict[str, Any] | None] = {}
+        self._coverage: dict[tuple[str, int], AudioCoverage] = {}
         self._input_file_ids: dict[str, int] = {}
         self._aac_priming_exposed_cache: bool | None = None
 
@@ -123,17 +140,14 @@ class TrackTimeline:
         return self.stream_info(stream.path, "audio", stream.ffprobe_stream_index)
 
     def decoded_audio_duration_ms(self, path: str, ffprobe_stream_index: int) -> int:
-        """Return playable audio duration, excluding codec priming and padding.
+        coverage = self.audio_coverage(path, ffprobe_stream_index)
+        return round(coverage.sample_count * 1000 / coverage.sample_rate)
 
-        Matroska's container duration includes AAC priming, while ffmpeg builds
-        disagree whether ``-show_frames`` exposes or consumes the skip/discard
-        padding.  Older Matroska muxers also round packet timestamps, so AAC is
-        measured in exact access-unit samples minus its signalled leading skip
-        and trailing discard.  If the muxer omits trailing discard entirely,
-        the result can overstate the playable duration by less than one AAC
-        access unit; callers account for that unavoidable codec budget.
-        Other codecs use their packet timeline.
-        """
+    def audio_coverage(self, path: str, ffprobe_stream_index: int) -> AudioCoverage:
+        """Measure samples independently of timestamp progression and file origin."""
+        key = path, ffprobe_stream_index
+        if key in self._coverage:
+            return self._coverage[key]
         stream = self.stream_info(path, "audio", ffprobe_stream_index)
         if stream is None:
             raise RuntimeError(
@@ -151,57 +165,66 @@ class TrackTimeline:
                 f"Invalid audio sample rate for stream #{ffprobe_stream_index} in {path}."
             )
 
+        packet_mode = stream.get("codec_name") == "aac" and stream.get("profile", "LC") == "LC"
+        if not packet_mode and stream.get("codec_name") == "aac" and stream.get("initial_padding"):
+            raise RuntimeError(f"Unknown AAC padding semantics for profile {stream.get('profile')} in {path}.")
+        if self.media_analysis:
+            self.media_analysis.interruption.check_for_stop()
         result = process_utils.start_process("ffprobe", [
-            "-v", "error",
-            "-select_streams", str(ffprobe_stream_index),
-            "-show_packets",
-            "-show_entries", "packet=pts_time,duration_time,side_data_list",
-            "-of", "json",
-            path,
+            "-v", "error", "-select_streams", str(ffprobe_stream_index),
+            "-show_packets" if packet_mode else "-show_frames",
+            "-show_entries", "packet=pts:packet_side_data=skip_samples,discard_padding"
+            if packet_mode else "frame=pts,nb_samples",
+            "-of", "json", path,
         ], logger=self.logger)
         process_utils.raise_on_error(result)
         try:
-            packets = json.loads(result.stdout).get("packets", [])
-            if not isinstance(packets, list) or not packets:
-                raise ValueError("no audio packets")
-
-            if stream.get("codec_name") == "aac":
-                def packet_padding(field: str) -> int:
-                    return max((
-                        int(side_data.get(field) or 0)
-                        for packet in packets
-                        for side_data in packet.get("side_data_list", [])
-                    ), default=0)
-
-                initial_padding = int(stream.get("initial_padding") or 0)
-                leading_padding = max(
-                    initial_padding,
-                    packet_padding("skip_samples"),
-                )
-                trailing_padding = packet_padding("discard_padding")
-                playable_samples = (
-                    len(packets) * _AAC_LC_SAMPLES_PER_PACKET
-                    - leading_padding
-                    - trailing_padding
-                )
-                playable_duration_ms = round(playable_samples * 1000 / sample_rate)
-            else:
-                playable_end_s = max(
-                    float(packet["pts_time"]) + float(packet["duration_time"])
-                    for packet in packets
-                    if "pts_time" in packet and "duration_time" in packet
-                )
-                playable_duration_ms = round(playable_end_s * 1000)
-        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            records = json.loads(result.stdout)["packets" if packet_mode else "frames"]
+            tick = Fraction(stream.get("time_base", "0")) * sample_rate
+            first_pts = records[0].get("pts")
+            count = leading = trailing = 0
+            error_reason = None
+            continuous_samples = 0
+            if packet_mode:
+                leading = int(stream.get("initial_padding") or 0)
+            for index, record in enumerate(records):
+                if self.media_analysis and index % 4096 == 0:
+                    self.media_analysis.interruption.check_for_stop()
+                pts = record.get("pts")
+                if not error_reason:
+                    if tick <= 0 or first_pts is None or pts is None:
+                        error_reason = f"unknown audio PTS at index {index}"
+                    elif abs((pts - first_pts) * tick - count) > max(1, tick):
+                        # A verified prefix is still usable. For a backwards
+                        # step, stop at the beginning of the overlap.
+                        continuous_samples = max(0, min(count, int((pts - first_pts) * tick)) - leading)
+                        error_reason = f"audio PTS discontinuity at index {index} after {count} samples"
+                if packet_mode:
+                    for side in record.get("side_data_list", []):
+                        skip = int(side.get("skip_samples") or 0)
+                        discard = int(side.get("discard_padding") or 0)
+                        if (skip and index) or (discard and index != len(records) - 1):
+                            continuous_samples = 0
+                            error_reason = f"interior audio padding at packet {index}"
+                        leading = max(leading, skip)
+                        trailing = max(trailing, discard)
+                    count += _AAC_LC_SAMPLES_PER_PACKET
+                else:
+                    count += int(record["nb_samples"])
+            stop = count - trailing
+            # An MP4 edit may shorten the last packet without discard side data.
+            if packet_mode and not mkvmerge_preserves_start(path) and stream.get("duration_ts") and tick > 0:
+                stop = min(stop, leading + round(int(stream["duration_ts"]) * tick))
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, ZeroDivisionError) as error:
             raise RuntimeError(
                 f"Could not determine decoded audio duration for stream "
                 f"#{ffprobe_stream_index} in {path}."
             ) from error
-        if playable_duration_ms <= 0:
-            raise RuntimeError(
-                f"Decoded audio stream #{ffprobe_stream_index} in {path} is empty."
-            )
-        return playable_duration_ms
+        if stop <= leading:
+            raise RuntimeError(f"Decoded audio stream #{ffprobe_stream_index} in {path} is empty.")
+        coverage = AudioCoverage(sample_rate, leading, stop, error_reason, continuous_samples if error_reason else stop - leading)
+        self._coverage[key] = coverage
+        return coverage
 
     @staticmethod
     def _start_ms(stream: dict[str, Any] | None) -> int | None:

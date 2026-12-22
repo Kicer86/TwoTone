@@ -365,6 +365,15 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
 
         self.assertEqual(offset, 471)
 
+    def test_mp4_edit_and_packet_skip_apply_once(self):
+        timeline = self._make_track_timeline()
+        path = os.path.join(timeline.workspace.root, "edit.mp4")
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "sine=r=48000:d=1.315", "-c:a", "aac", path,
+        ], expected_path=path)
+        coverage = timeline.audio_coverage(path, 0)
+        self.assertEqual((coverage.first, coverage.sample_count), (1024, 63120))
+
     def test_signed_start_and_relative_end(self):
         stream = {"start_time": "-0.750", "duration": "1.25"}
         self.assertEqual(TrackTimeline.stream_start_offset_ms(stream), -750)
