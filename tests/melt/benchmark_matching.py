@@ -1,4 +1,4 @@
-"""M1 CPU benchmark, run from a checkout with the video fixtures initialized.
+"""M1 and M2 CPU benchmark, run from a checkout with the video fixtures initialized.
 
     PYTHONPATH=tests python -m melt.benchmark_matching --output report.json
 
@@ -26,9 +26,9 @@ from unittest.mock import patch
 import cv2 as cv
 import numpy as np
 
-from twotone.tools.melt import frame_comparison
+from twotone.tools.melt import frame_comparison, sample_retrieval
 from twotone.tools.melt.pair_matcher import PairMatcher
-from twotone.tools.melt.phash_cache import compute_phash
+from twotone.tools.melt.phash_cache import PhashCache, compute_phash
 from twotone.tools.melt.picture_geometry import Evidence, compare, describe, overlap_distance
 from twotone.tools.utils import files_utils, generic_utils, media_analysis
 
@@ -199,6 +199,26 @@ def geometry_scores(images, count, method):
     return matrix, negatives, stats
 
 
+def shortlist_scores(paths, aspects, count):
+    """Measure directional recall before verification and strict rank after it."""
+    stats = Counter()
+    for source, target in (paths, reversed(paths)):
+        left, right = dict(enumerate(source)), dict(enumerate(target))
+        hashes = sample_retrieval.hash_candidates(left, right, PhashCache(aspects=aspects))
+        indexed = sample_retrieval.orb_candidates(left, right)
+        union = {(c.left, c.right) for c in hashes} | indexed
+        stats["queries"] += len(left)
+        stats["hash_hits"] += sum(c.left == c.right for c in hashes)
+        stats["orb_hits"] += sum(i == j for i, j in indexed)
+        stats["union_hits"] += sum(i == j for i, j in union)
+        stats["comparisons"] += len(union)
+        checked = {}
+        sample_retrieval.verify_samples(left, right, hashes, checked, logging.getLogger(__name__))
+        for i in left:
+            stats[rank([checked.get((i, j)) for j in right], i, count)] += 1
+    return dict(stats)
+
+
 def benchmark_case(clips_by_film, case, directory, calibration=None):
     count = len(clips_by_film[0])
     # Each invocation owns exactly one normalized geometry. Never share
@@ -229,6 +249,7 @@ def benchmark_case(clips_by_film, case, directory, calibration=None):
         else:
             limits[method] = calibration[method]
         output[method] = {**stats, **summarize(matrix, count, limits[method])}
+    output["shortlist"] = shortlist_scores(paths, aspects, count)
     return limits, output
 
 
