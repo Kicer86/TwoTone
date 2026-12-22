@@ -257,7 +257,7 @@ class PairMatcher:
             side.path,
             identity_wd,
             frame_ranges,
-            sample_frames,
+            side.all_frames,
             f"Identity samples: {side.label}",
         )
         if any(info.get("path") is None for info in sample_frames.values()):

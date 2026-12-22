@@ -486,19 +486,7 @@ def probe_frame_timestamps(
     return mapping
 
 
-def _timestamp_ranges_for_frame_ranges(
-    frame_ranges: list[tuple[int, int]],
-    probed_metadata: dict[int, Any],
-    correction_ms: int,
-    time_base: Fraction | None = None,
-) -> list[tuple[float, float]]:
-    """Translate frame-id ranges to filter ticks (legacy probes use seconds).
-
-    FFmpeg filter frame counters may restart when a stream changes format in
-    the middle of a file. Probed global frame ordinals do not, so timestamps
-    are the stable selector shared by both cases. Repeated legacy frame IDs
-    naturally produce multiple timestamp ranges, matching the old behavior.
-    """
+def _frame_selector(frame_ranges: list[tuple[int, int]]) -> Callable[[int], bool]:
     merged_ranges: list[tuple[int, int]] = []
     for start, end in sorted(frame_ranges):
         if merged_ranges and start <= merged_ranges[-1][1] + 1:
@@ -512,22 +500,27 @@ def _timestamp_ranges_for_frame_ranges(
         index = bisect_right(starts, frame_id) - 1
         return index >= 0 and frame_id <= merged_ranges[index][1]
 
+    return is_selected
+
+
+def _timestamp_ranges_for_frame_ranges(
+    frame_ranges: list[tuple[int, int]],
+    probed_metadata: dict[int, Any],
+    correction_ms: int,
+) -> list[tuple[float, float]]:
+    """Legacy probes may repeat frame IDs when the stream changes format."""
+    is_selected = _frame_selector(frame_ranges)
     timestamp_ranges: list[tuple[float, float]] = []
     run_open = False
     for timestamp_ms, info in sorted(probed_metadata.items()):
-        observation = info.get("observation")
-        if (observation.time_base if observation else None) != time_base:
-            raise RuntimeError(f"0:v:0 inconsistent filter time base at {timestamp_ms} ms")
-        if is_selected(int(info["frame_id"])):
-            position = observation.pts if observation else (timestamp_ms - correction_ms) / 1000
+        selected = is_selected(int(info["frame_id"]))
+        if selected:
+            position = (timestamp_ms - correction_ms) / 1000
             if run_open:
                 timestamp_ranges[-1] = (timestamp_ranges[-1][0], position)
             else:
                 timestamp_ranges.append((position, position))
-            run_open = True
-        else:
-            run_open = False
-
+        run_open = selected
     return timestamp_ranges
 
 
@@ -623,184 +616,216 @@ def extract_frames_at_ranges(
     temporary subdirectory, which are renamed once exact PTS values are read
     from its encoding statistics.
 
-    Uses FFmpeg's select filter on integer PTS (seconds for legacy probes) so only the
-    requested frames are encoded and written, and ends the filter graph at
-    the following known frame so decoding does not continue through the rest
-    of the video. Frame ranges are translated to timestamp ranges first because
-    FFmpeg's filter-local ``n`` counter can restart when video parameters change
-    mid-file. The select expression is structured as a balanced binary tree of
-    ``+`` operations so that the parser stack depth is O(log₂ N) instead of
-    O(N), allowing thousands of ranges in a single ffmpeg invocation.
-
-    Raises RuntimeError if the extracted images cannot be matched one-to-one
-    to all requested, known timestamps. Partial extraction must not look like
-    a successful scan to callers.
+    Exact scans use bounded windows. Keep the keyframe returned by the
+    demuxer as a witness for the origin of FFmpeg's local frame counter.
+    Publish only after every window matches the shared scan.
     """
     if not frame_ranges or not probed_metadata:
         return
 
     logger = logger or DEFAULT_LOGGER
-    first = next(iter(probed_metadata.values())).get("observation")
-    exact = first is not None
-    timestamp_correction_ms = 0 if exact else _showinfo_timestamp_correction_ms(video_path, logger=logger)
-    timestamp_ranges = _timestamp_ranges_for_frame_ranges(
-        frame_ranges,
-        probed_metadata,
-        timestamp_correction_ms,
-        first.time_base if first else None,
-    )
-    if not timestamp_ranges:
-        return
-    requested_frame_ids = {
-        frame_id for start, end in frame_ranges for frame_id in range(start, end + 1)
-    }
-    expected_timestamps = {
-        timestamp for timestamp, info in probed_metadata.items()
-        if int(info["frame_id"]) in requested_frame_ids
-    }
-    select_expr = _balanced_timestamp_select_expr(timestamp_ranges, exact=exact)
-
-    scale_filter = ""
-    if isinstance(scale, float):
-        if scale != 1.0:
-            rscale = 1 / scale
-            scale_filter = f"scale=iw/{rscale}:ih/{rscale}"
-    elif isinstance(scale, tuple):
-        scale_filter = f"scale={scale[0]}:{scale[1]}"
-
-    vf_parts = []
-    last_requested_timestamp = max(expected_timestamps)
-    next_timestamp = next(
-        (
-            timestamp
-            for timestamp in sorted(probed_metadata)
-            if timestamp > last_requested_timestamp
-        ),
-        None,
-    )
-    if next_timestamp is not None and exact:
-        vf_parts.append(f"trim=end_pts={probed_metadata[next_timestamp]['observation'].pts}")
-    elif next_timestamp is not None:
-        extraction_end = (next_timestamp - timestamp_correction_ms) / 1000
-        vf_parts.append(f"trim=end={extraction_end:.6f}")
-    vf_parts.extend([f"select='{select_expr}'", "showinfo"])
-    if scale_filter:
-        vf_parts.append(scale_filter)
-
-    total_frames = len(expected_timestamps)
-
-    basename = os.path.basename(video_path)
-    bar_desc = desc or f"Extracting frames: {basename}"
-
-    pbar = tqdm(
-        total=total_frames,
-        desc=bar_desc,
-        unit="frame",
-        **get_tqdm_defaults(),
-    )
-
-    def _on_line(line: str) -> None:
-        if _SHOWINFO_FRAME_RE.search(line):
-            pbar.update(1)
-
-    fallback_options: list[list[str]] = [["-fps_mode", "passthrough"]] if exact else [
-        ["-fps_mode", "vfr"],
-        ["-fps_mode", "cfr"],
-        [],
-    ]
-
-    work_dir = tempfile.mkdtemp(prefix=".extract_", dir=target_dir)
-    frame_stats_path = os.path.join(work_dir, "frames.txt")
-    output_pattern = os.path.join(work_dir, f"frame_%08d.{format}")
-
-    def _clean_work_dir():
-        for filename in os.listdir(work_dir):
-            os.unlink(os.path.join(work_dir, filename))
-
-    try:
-        last_stderr: list[str] = []
-        for opts in fallback_options:
-            _clean_work_dir()
-            pbar.reset()
-
-            args = [
-                "-i", video_path,
-                "-map", "0:v:0",
-                "-an", "-sn", "-dn",
-                *opts,
-                # Match the filter time base used by MediaAnalysisSession.
-                "-enc_time_base:v:0", "filter",
-                "-q:v", "2",
-                "-vf", ",".join(vf_parts),
-                "-stats_enc_pre:v:0", frame_stats_path,
-                "-stats_enc_pre_fmt:v:0", "{ni} {pts} {tb}",
-                output_pattern,
-            ]
-
-            proc, stderr_lines = _start_ffmpeg_streaming(args, interruption, on_line=_on_line, logger=logger)
-            last_stderr = stderr_lines
-
-            if proc.returncode == 0:
-                break
-        else:
-            pbar.close()
-            stderr_tail = "".join(last_stderr[-20:]) if last_stderr else "(no output)"
-            raise RuntimeError(
-                f"ffmpeg selective extraction failed for {basename}. "
-                f"Last output:\n{stderr_tail}"
-            )
-
-        pbar.close()
-
-        observations = read_frame_observations(frame_stats_path)
+    selected = _frame_selector(frame_ranges)
+    origin = next(iter(probed_metadata.values())).get("observation")
+    exact = origin is not None
+    cache_key = (video_path, target_dir, format, scale)
+    anchors: dict[int, FrameObservation] = {}
+    windows: list[list[int]] = []
+    for ts, info in sorted(probed_metadata.items()):
+        observation = info.get("observation")
+        if getattr(observation, "time_base", None) != getattr(origin, "time_base", None):
+            raise RuntimeError(f"{video_path} 0:v:0 inconsistent filter time base at {ts} ms")
         if exact:
-            ordered = sorted(expected_timestamps)
-            expected = tuple(probed_metadata[ts]["observation"] for ts in ordered)
-            if observations != expected:
-                mismatch = next(
-                    (i for i, (actual, wanted) in enumerate(zip(observations, expected)) if actual != wanted),
-                    min(len(expected), len(observations)),
-                )
-                raise RuntimeError(
-                    f"Inconsistent extraction for {basename} 0:v:0 at output {mismatch}: "
-                    f"expected {expected[mismatch:mismatch + 1]}, got {observations[mismatch:mismatch + 1]}"
-                )
-            frame_entries = [(frame.frame_id, ts) for frame, ts in zip(observations, ordered)]
-        else:
-            frame_entries = [(frame.frame_id, frame.legacy_ms(timestamp_correction_ms)) for frame in observations]
-        frame_files = sorted(
-            filename
-            for filename in os.listdir(work_dir)
-            if filename.startswith("frame_") and filename.endswith(f".{format}")
+            anchors[observation.pts] = observation
+        if not selected(info["frame_id"]):
+            continue
+        if exact and info.get("extraction") == (cache_key, info.get("path")) and os.path.isfile(info["path"]):
+            continue
+        # Coalesce nearby requests, limiting both elapsed time and work on
+        # high-rate inputs. Legacy probes have no absolute seek witness.
+        if not windows or (exact and (
+            ts - windows[-1][-1] > 12000 or ts - windows[-1][0] >= 90000
+            or info["frame_id"] - probed_metadata[windows[-1][0]]["frame_id"] >= 4096
+        )):
+            windows.append([])
+        windows[-1].append(ts)
+    if not windows:
+        return
+
+    if exact and isinstance(scale, tuple):
+        # For an automatic dimension use a square estimate. The matcher
+        # requests 960-wide PNGs and stages every window before publication.
+        width, height = scale
+        pixels = width * height if min(scale) > 0 else max(scale) ** 2
+        scratch = (sum(map(len, windows)) + 1) * (pixels * 3 + 4096)
+        if shutil.disk_usage(target_dir).free < scratch:
+            raise RuntimeError(
+                f"{video_path} 0:v:0 at {windows[0][0]}–{windows[-1][-1]} ms: "
+                f"insufficient scratch space (estimated {scratch} bytes)"
+            )
+
+    correction = 0 if exact else _showinfo_timestamp_correction_ms(video_path, logger=logger)
+    basename = os.path.basename(video_path)
+    with tempfile.TemporaryDirectory(prefix=".extract_", dir=target_dir) as staging:
+        pending = {}
+        for timestamps in windows:
+            start = probed_metadata[timestamps[0]].get("observation")
+            seeks = [0.0]
+            if start and start.start > 2:
+                seeks = [float(start.start) - 1, max(0.0, float(start.start) - 12)]
+            for seek in seeks:
+                if interruption:
+                    interruption.check_for_stop()
+                try:
+                    pending.update(_extract_window(
+                        video_path, staging, timestamps, probed_metadata, anchors, correction,
+                        seek, format, scale, interruption, desc, logger,
+                    ))
+                    break
+                except RuntimeError as error:
+                    if seek == seeks[-1]:
+                        raise RuntimeError(
+                            f"{basename} 0:v:0 at {timestamps[0]}–{timestamps[-1]} ms: {error}"
+                        ) from error
+                    logger.debug("Retrying with more preroll after %s", error)
+
+        if interruption:
+            interruption.check_for_stop()
+        for ts, filename in pending.items():
+            final_path = os.path.join(target_dir, filename)
+            os.replace(os.path.join(staging, filename), final_path)
+            probed_metadata[ts]["path"] = final_path
+            if exact:
+                probed_metadata[ts]["extraction"] = (cache_key, final_path)
+
+
+def _verify_window(
+    observations: tuple[FrameObservation, ...],
+    expected: tuple[FrameObservation, ...],
+    anchors: dict[int, FrameObservation],
+) -> int:
+    """Verify absolute observations and return the number of preroll images to discard."""
+    skip = 0
+    if anchors and observations:
+        witness = observations[0]
+        anchor = anchors.get(witness.pts) if witness.pts is not None else None
+        if not anchor or witness.frame_id != 0 or witness.time_base != anchor.time_base:
+            raise RuntimeError(f"Unknown seek origin {witness}")
+        observations = tuple(FrameObservation(f.frame_id + anchor.frame_id, f.pts, f.time_base)
+                             for f in observations)
+        # A format change in the preroll can emit another witness.
+        # Verify its absolute ordinal before discarding it as well.
+        first = expected[0]
+        for frame in observations:
+            if frame.pts is not None and first.pts is not None and frame.pts >= first.pts:
+                break
+            if frame.pts is None or anchors.get(frame.pts) != frame:
+                raise RuntimeError(f"Inconsistent seek preroll {frame}")
+            skip += 1
+        observations = observations[skip:]
+    if observations != expected:
+        mismatch = next(
+            (i for i, (actual, wanted) in enumerate(zip(observations, expected)) if actual != wanted),
+            min(len(expected), len(observations)),
         )
+        raise RuntimeError(
+            f"Inconsistent extraction at output {mismatch}: "
+            f"expected {expected[mismatch:mismatch + 1]}, got {observations[mismatch:mismatch + 1]}"
+        )
+    return skip
 
-        if len(frame_entries) != len(frame_files):
-            raise RuntimeError(
-                f"Frame count mismatch for {basename}: FFmpeg statistics reported "
-                f"{len(frame_entries)} frames but {len(frame_files)} files "
-                "on disk."
-            )
 
-        extracted_timestamps = {timestamp for _, timestamp in frame_entries}
-        missing = sorted(expected_timestamps - extracted_timestamps)
-        unexpected = sorted(extracted_timestamps - expected_timestamps)
-        if missing or unexpected or len(extracted_timestamps) != len(frame_entries):
-            raise RuntimeError(
-                f"Incomplete or inconsistent frame extraction for {basename}: "
-                f"expected {len(expected_timestamps)} frames, got {len(frame_entries)}; "
-                f"missing timestamps (ms): {missing[:5]}; "
-                f"unexpected timestamps (ms): {unexpected[:5]}."
-            )
+def _extract_window(
+    video_path: str, staging: str, timestamps: list[int], metadata: dict[int, Any],
+    anchors: dict[int, FrameObservation], correction: int, seek: float, format: str,
+    scale: float | tuple[int, int], interruption: InterruptibleProcess | None,
+    desc: str | None, logger: logging.Logger,
+) -> dict[int, str]:
+    basename = os.path.basename(video_path)
+    exact = bool(anchors)
+    filters = []
+    inputs = []
+    if exact:
+        expected = tuple(metadata[ts]["observation"] for ts in timestamps)
+        first, last = expected[0], expected[-1]
+        # Independent trim filters stop at the earlier limit even when the
+        # demuxer ignores -ss or jumps to a distant keyframe.
+        filters.extend([f"trim=end_frame={last.frame_id - first.frame_id + 2048}",
+                        f"trim=end_pts={last.pts + 1}"])
+        ranges: list[tuple[float, float]] = []
+        previous = first.frame_id - 2
+        for frame in expected:
+            if frame.frame_id == previous + 1:
+                ranges[-1] = (ranges[-1][0], frame.pts)
+            else:
+                ranges.append((frame.pts, frame.pts))
+            previous = frame.frame_id
+        inputs = ["-loglevel", "verbose", "-xerror"]
+        if seek:
+            inputs += ["-ss", f"{seek:.6f}", "-noaccurate_seek", "-copyts", "-start_at_zero"]
+    else:
+        following = min((ts for ts in metadata if ts > timestamps[-1]), default=None)
+        if following is not None:
+            filters.append(f"trim=end={(following - correction) / 1000:.6f}")
+        ranges = _timestamp_ranges_for_frame_ranges(
+            [(metadata[ts]["frame_id"], metadata[ts]["frame_id"]) for ts in timestamps], metadata, correction,
+        )
+    expr = _balanced_timestamp_select_expr(ranges, exact=exact)
+    if seek:
+        # Filter-local n restarts on a format change. Only request a
+        # witness before the first target, never inside a selected window.
+        expr = f"eq(n\\,0)*lt(pts\\,{first.pts})+{expr}"
+    filters.extend([f"select='{expr}'", "showinfo"])
+    if isinstance(scale, tuple):
+        filters.append(f"scale={scale[0]}:{scale[1]}")
+    elif scale != 1.0:
+        filters.append(f"scale=iw/{1 / scale}:ih/{1 / scale}")
 
-        for (_, timestamp_ms), filename in zip(frame_entries, frame_files):
-            frame_no = probed_metadata[timestamp_ms]["frame_id"]
+    with tempfile.TemporaryDirectory(dir=staging) as work_dir, tqdm(
+        total=len(timestamps), desc=desc or f"Extracting frames: {basename}", unit="frame", **get_tqdm_defaults(),
+    ) as pbar:
+        def progress(line: str) -> None:
+            if _SHOWINFO_FRAME_RE.search(line):
+                pbar.update(1)
 
-            final_path = os.path.join(target_dir, f"frame_{frame_no:06d}_{timestamp_ms:010d}.{format}")
-            os.replace(os.path.join(work_dir, filename), final_path)
-            probed_metadata[timestamp_ms]["path"] = final_path
-    finally:
-        pbar.close()
-        shutil.rmtree(work_dir, ignore_errors=True)
+        stats = os.path.join(work_dir, "frames.txt")
+        args = [
+            *inputs, "-i", video_path, "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-fps_mode", "passthrough" if exact else "vfr",
+            "-enc_time_base:v:0", "filter", "-q:v", "2", "-vf", ",".join(filters),
+            "-stats_enc_pre:v:0", stats, "-stats_enc_pre_fmt:v:0", "{ni} {pts} {tb}",
+            os.path.join(work_dir, f"frame_%08d.{format}"),
+        ]
+        proc, lines = _start_ffmpeg_streaming(args, interruption, on_line=progress, logger=logger)
+        if exact:
+            decoded = next((int(m[1]) for line in reversed(lines)
+                            if (m := re.search(r"(\d+) frames decoded", line))), None)
+            logger.debug("Decoded %s frames for %d requested images of %s", decoded, len(timestamps), basename)
+        if proc.returncode:
+            raise RuntimeError(f"ffmpeg selective extraction failed for {basename}. Last output:\n{''.join(lines[-20:])}")
+
+        observations = read_frame_observations(stats)
+        files = sorted(name for name in os.listdir(work_dir) if name.startswith("frame_"))
+        if len(observations) != len(files):
+            raise RuntimeError(f"Frame count mismatch for {basename}: {len(observations)} observations, {len(files)} images")
+        if exact:
+            skip = _verify_window(observations, expected, anchors if seek else {})
+            files = files[skip:]
+            extracted = timestamps
+        else:
+            extracted = [f.legacy_ms(correction) for f in observations]
+            if sorted(extracted) != timestamps:
+                raise RuntimeError(
+                    f"Incomplete or inconsistent frame extraction for {basename}: "
+                    f"missing timestamps (ms): {sorted(set(timestamps) - set(extracted))[:5]}; "
+                    f"unexpected timestamps (ms): {sorted(set(extracted) - set(timestamps))[:5]}."
+                )
+
+        pending = {}
+        for ts, name in zip(extracted, files):
+            filename = f"frame_{metadata[ts]['frame_id']:06d}_{ts:010d}.{format}"
+            os.replace(os.path.join(work_dir, name), os.path.join(staging, filename))
+            pending[ts] = filename
+        return pending
 
 
 def get_video_duration(video_file, logger: logging.Logger | None = None):
