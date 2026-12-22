@@ -401,6 +401,59 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
         timeline.decode_audio_stream_to_flac(AudioStreamRef(path, 0, 0, None), path + ".flac")
         self.assertEqual(timeline.audio_coverage(path + ".flac", 0).sample_count, 63120)
 
+    @parameterized.expand([(0,), (250,)])
+    def test_remux_preserves_picture_gap_and_relative_impulse(self, delay_ms):
+        timeline = self._make_track_timeline()
+        root = timeline.workspace.root
+        source, copy, remux, cfr = [os.path.join(root, name + ".mkv") for name in ("input", "copy", "remux", "cfr")]
+        run_ffmpeg([
+            "-f", "lavfi", "-i", "testsrc2=s=128x96:r=25:d=3",
+            "-f", "lavfi", "-i", r"aevalsrc=eq(n\,24000):s=48000:d=2",
+            "-vf", r"select=not(eq(n\,25))", "-fps_mode", "passthrough",
+            "-af", f"asetpts=PTS+{delay_ms}/1000/TB", "-c:v", "ffv1", "-c:a", "aac", source,
+        ], expected_path=source)
+        run_ffmpeg(["-i", source, "-map", "0", "-c", "copy", copy], expected_path=copy)
+        subprocess.run(["mkvmerge", "-q", "-o", remux, source], check=True)
+
+        def pictures(path):
+            rows = subprocess.check_output([
+                "ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough",
+                "-enc_time_base:v", "1/1000", "-f", "framemd5", "-",
+            ], text=True)
+            return [row.split(",") for row in rows.splitlines() if not row.startswith("#")]
+
+        original = pictures(source)
+        hashes = [row[-1] for row in original]
+        self.assertEqual(len(set(hashes)), 74)
+        for path in (source, copy, remux):
+            with self.subTest(path=path):
+                rows = pictures(path)
+                self.assertEqual([row[-1] for row in rows], hashes)
+                pts = [int(row[2]) for row in rows]
+                self.assertEqual([t - pts[0] for t in pts], [40 * i for i in range(75) if i != 25])
+                # Measure the remux itself independently of the preparation policy.
+                samples = array("h", subprocess.check_output([
+                    "ffmpeg", "-v", "error", "-i", path, "-map", "0:a:0", "-f", "s16le", "-",
+                ]))
+                peak = max(range(len(samples)), key=lambda i: abs(samples[i]))
+                self.assertGreater(abs(samples[peak]), 1000)
+                decoded = json.loads(subprocess.check_output([
+                    "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_frames",
+                    "-show_entries", "frame=pts_time,nb_samples", "-of", "json", path,
+                ]))["frames"]
+                self.assertEqual(len(samples), sum(frame["nb_samples"] for frame in decoded))
+                video = timeline.stream_start_offset_ms(timeline.stream_info(path, "video", 0))
+                for frame in decoded:
+                    if peak < frame["nb_samples"]:
+                        break
+                    peak -= frame["nb_samples"]
+                audio = float(frame["pts_time"]) * 1000
+                self.assertAlmostEqual(audio - video + peak / 48, 500 + delay_ms, delta=1)
+        run_ffmpeg(["-i", source, "-an", "-vf", "fps=25", "-c:v", "ffv1", cfr], expected_path=cfr)
+        duplicates = [row[-1] for row in pictures(cfr)]
+        self.assertEqual(len(duplicates), 75)
+        self.assertEqual(list(dict.fromkeys(duplicates)), hashes)
+
     def test_signed_start_and_relative_end(self):
         stream = {"start_time": "-0.750", "duration": "1.25"}
         self.assertEqual(TrackTimeline.stream_start_offset_ms(stream), -750)
