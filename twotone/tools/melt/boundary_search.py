@@ -328,4 +328,4 @@ class BoundarySearch:
             verify_context.phash.get(lhs_path)
             - verify_context.phash.get(rhs_path)
         )
-        return distance <= verify_context.cutoff
+        return distance <= verify_context.cutoff or (lhs_timestamp, rhs_timestamp) in verify_context.verified_overlaps

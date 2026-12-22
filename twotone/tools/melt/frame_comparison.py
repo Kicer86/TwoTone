@@ -16,6 +16,7 @@ import numpy as np
 from tqdm import tqdm
 
 from ..utils import files_utils, generic_utils, image_utils, video_utils
+from . import picture_geometry
 from .melt_common import FrameInfo, FramesInfo
 from .phash_cache import PhashCache
 
@@ -110,6 +111,7 @@ class BoundaryVerifyContext:
     rhs: VerifySide
     phash: PhashCache
     cutoff: float
+    verified_overlaps: set[tuple[int, int]] = field(default_factory=set)
 
 
 def extracted_path(info: FrameInfo) -> str:
@@ -221,6 +223,7 @@ class FrameComparison:
         lhs: MatchingSide,
         rhs: MatchingSide,
     ) -> None:
+        self.verify_geometry = False
         self.interruption = interruption
         self.logger = logger
         self.lhs = lhs
@@ -412,7 +415,22 @@ class FrameComparison:
             distance,
             context.cutoff,
         )
-        return distance <= context.cutoff
+        if distance <= context.cutoff:
+            return True
+        # An independently verified overlap can explain a failed whole-frame
+        # comparison on a moving crop. Require the strict scene hash cutoff
+        # on shared pixels, never raise the calibrated boundary cutoff.
+        if self.verify_geometry:
+            lhs = cv.imread(lhs_path, cv.IMREAD_GRAYSCALE)
+            rhs = cv.imread(rhs_path, cv.IMREAD_GRAYSCALE)
+            if lhs is not None and rhs is not None:
+                evidence = picture_geometry.compare(
+                    picture_geometry.describe(lhs, "sift"), picture_geometry.describe(rhs, "sift"),
+                )
+                if evidence is not None and evidence.distance <= MIN_PHASH_CUTOFF:
+                    context.verified_overlaps.add((lhs_timestamp, rhs_timestamp))
+                    return True
+        return False
 
     def prefetch(self, side: MatchingSide, timestamps: list[int]) -> None:
         """Extract the not-yet-extracted frames of *side* at *timestamps*."""

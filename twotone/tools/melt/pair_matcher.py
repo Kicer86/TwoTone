@@ -485,9 +485,6 @@ class PairMatcher:
         lhs_scene_changes = self._detect_scenes_for(lhs_analysis, self.lhs.label)
         rhs_scene_changes = self._detect_scenes_for(rhs_analysis, self.rhs.label)
 
-        if len(lhs_scene_changes) == 0 or len(rhs_scene_changes) == 0:
-            raise RuntimeError("Not enough scene changes detected")
-
         return lhs_scene_changes, rhs_scene_changes
 
     def _detect_scenes_for(
@@ -548,8 +545,9 @@ class PairMatcher:
             (self.lhs, lhs_scene_changes, lhs_scene_ranges),
             (self.rhs, rhs_scene_changes, rhs_scene_ranges),
         )
-        for side, _, scene_ranges in sides:
-            self._extract_scene_frames_for(side, scene_ranges)
+        for side, changes, scene_ranges in sides:
+            if changes:
+                self._extract_scene_frames_for(side, scene_ranges)
         for side, scene_changes, _ in sides:
             self.logger.debug(
                 "%s key frames: %s",
@@ -696,6 +694,7 @@ class PairMatcher:
         candidates = sample_retrieval.hash_candidates(left, right, self.phash)
         if not initial:
             return self._precision_pairs(lhs, rhs, self._build_initial_candidates(candidates))
+        self.frame_comparison.verify_geometry = False
 
         # Discover before fitting any line. Where multiple good matches
         # compete for one scene, prefer the supported sequence over a
@@ -720,7 +719,39 @@ class PairMatcher:
 
         precise = self._precision_pairs(lhs, rhs, self._build_initial_candidates(candidates))
         self.discovery = Discovery((tuple(precise),)) if precise else Discovery()
+        if len(precise) < 4:
+            sampled = self._sample_long_shots(lhs, rhs, checked)
+            if len(sampled.pairs) >= 6 or len(sampled.runs) > 1 or sampled.alternative:
+                self.frame_comparison.verify_geometry = True
+                self.discovery = sampled
+                return sampled.pairs
         return precise
+
+    def _sample_long_shots(
+        self, lhs: FramesInfo, rhs: FramesInfo, checked: dict[tuple[int, int], int | None],
+    ) -> Discovery:
+        # Bisect the sampled intervals at most once. The shared scan
+        # supplies presentation coordinates, never inferred matches.
+        grids = [sorted(side.all_frames) for side in (self.lhs, self.rhs)]
+        stamps = [set(lhs), set(rhs)]
+        result = Discovery()
+        for divisions in (8, 16):
+            self.interruption.check_for_stop()
+            previous = sum(map(len, stamps))
+            for side, keys, selected in zip((self.lhs, self.rhs), grids, stamps):
+                if keys:
+                    selected.update(keys[round(i * (len(keys) - 1) / divisions)] for i in range(divisions + 1))
+                    self.frame_comparison.prefetch(side, sorted(selected))
+            if sum(map(len, stamps)) == previous:
+                continue
+            a, b = self._normalize_extracted(sorted(stamps[0]), sorted(stamps[1]))
+            left = sample_retrieval.distinct_samples(a, self.phash)
+            right = sample_retrieval.distinct_samples(b, self.phash)
+            candidates = sample_retrieval.hash_candidates(left, right, self.phash)
+            result = sample_retrieval.verify_samples(left, right, candidates, checked, self.logger)
+            if len(result.pairs) >= 6:
+                break
+        return result
 
     def _precision_pairs(
         self, lhs: FramesInfo, rhs: FramesInfo, initial: list[tuple[int, int]],

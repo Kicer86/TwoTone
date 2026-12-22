@@ -352,29 +352,24 @@ class PairMatcherIntegrationTest(MeltTestBase):
         # A real movie body has several cuts — this is not a degenerate match.
         self.assertGreaterEqual(len(body_grass), 5)
 
-    def test_pair_matcher_refuses_too_few_scene_anchors(self):
-        """Multi-scene sample (82.6s) vs VHS degraded version (78.7s, 1.05x speed, crop, blur).
-
-        The sample splices five long shots, so the calibrated scene threshold
-        finds too few cuts to pin one line through the matched pairs.  No
-        relation is certified, and melt refuses instead of aligning to an
-        unproven one.
-        """
-        file1 = add_to_test_dir(self.wd.path, self.sample_video_file)
-        file2 = add_to_test_dir(self.wd.path, self.sample_vhs_video_file)
-
-        interruption = generic_utils.InterruptibleProcess()
-        pair_matcher = self._make_pair_matcher(interruption, file1, file2, logging.getLogger("PM"))
-        # Keep matching decisions available for platform-specific failures,
-        # without printing the full trace for successful runs.
-        with self.assertLogs("PM", level="DEBUG") as trace:
-            result = pair_matcher.create_segments_mapping()
-        diagnostics = "\n".join(trace.output)
-
-        self.assertEqual(result.relation, MappingRelation.UNRESOLVED, diagnostics)
-        self.assertRegex(result.unresolved_reason, r"^only [0-3] matched pair\(s\)", diagnostics)
-        with self.assertRaisesRegex(RuntimeError, "does not support one time offset"):
-            _validate(result)
+    @parameterized.expand([("original", False), ("vhs", True)])
+    def test_pair_matcher_vhs_long_shots(self, _name, reverse):
+        """Five long shots at 1.05x speed with a moving crop, blur and frame resampling."""
+        paths = [self.sample_video_file, self.sample_vhs_video_file]
+        if reverse:
+            paths.reverse()
+        matcher = self._make_pair_matcher(generic_utils.InterruptibleProcess(), *paths)
+        result = matcher.create_segments_mapping()
+        self.assertEqual(result.relation, MappingRelation.GLOBAL_LINEAR, result.unresolved_reason)
+        self.assertGreaterEqual(len(result.discovery.pairs), 6)
+        self.assertGreaterEqual(len(result.mapping), 6)
+        self.assertEqual(result.mapping[0], (min(matcher.lhs.all_frames), min(matcher.rhs.all_frames)))
+        self.assertEqual(result.mapping[-1], (max(matcher.lhs.all_frames), max(matcher.rhs.all_frames)))
+        start = min((matcher.rhs if reverse else matcher.lhs).all_frames)
+        for left, right in result.mapping:
+            original, degraded = (right, left) if reverse else (left, right)
+            self.assertAlmostEqual(original - start, degraded * 1.05, delta=80)
+        _validate(result)
 
     def test_pair_matcher_black_intro_same_length(self):
         """Both files have the same length black intro — boundary should extend through it."""

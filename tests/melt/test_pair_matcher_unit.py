@@ -120,6 +120,29 @@ class PairMatcherUnitTest(unittest.TestCase):
         self.assertEqual(len(pairs), 1)
         self.assertIn("only 1 matched pair", pm._certify_global_linear(pairs, [], [])[1])
 
+    def test_no_cuts_sample_budget_and_no_duplicate_verification(self):
+        pm = self._make_pair_matcher()
+        for side in (pm.lhs, pm.rhs):
+            side.all_frames = {i * 40: {"frame_id": i, "path": None} for i in range(321)}
+
+        def extract(_path, directory, ranges, frames, *_args, **_kwargs):
+            for start, end in ranges:
+                self.assertEqual(start, end)
+                frame = frames[start * 40]
+                self.assertIsNone(frame["path"])
+                path = os.path.join(directory, f"{start}.png")
+                frame["path"] = path
+                self.assertTrue(cv.imwrite(path, np.full((128, 128), 70, np.uint8)))
+
+        with patch.object(pm.frame_comparison, "extract_frames", side_effect=extract), \
+             patch("twotone.tools.melt.picture_geometry.compare", return_value=None) as verify:
+            pm._extract_scene_frames([], [])
+            with self.assertRaisesRegex(RuntimeError, "No matching pairs"):
+                pm._match_key_frames({}, {})
+        self.assertEqual(verify.call_count, 1)
+        for side in (pm.lhs, pm.rhs):
+            self.assertEqual(len(side.normalized_frames), 17)
+
     @staticmethod
     def _validate(result: SegmentsMappingResult) -> None:
         """Apply the default melt acceptance check to a matcher result."""
