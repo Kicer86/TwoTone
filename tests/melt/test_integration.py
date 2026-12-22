@@ -199,11 +199,27 @@ class MeltIntegrationTest(MeltTestBase):
         output_file_hash = hashes(output_dir)
         self.assertEqual(len(output_file_hash), 0)
 
-    def test_allow_video_timeline_mismatch(self):
-        source, degraded = self.edge_fixtures["black_intro_same"]
-        file1 = add_to_test_dir(self.wd.path, source)
-        file2 = add_to_test_dir(self.wd.path, degraded)
+    def _vhs_inputs(self):
+        # The original stream-copy concatenation has overlapping AAC packets
+        # at the joins. Keep both video streams intact and supply one continuous
+        # audio timeline for the successful mux tests.
+        source = os.path.join(self.wd.path, "continuous.mp4")
+        run_ffmpeg([
+            "-i", self.sample_video_file, "-c:v", "copy", "-af", "aresample=async=1:first_pts=0",
+            "-c:a", "aac", source,
+        ], expected_path=source)
+        return source, add_to_test_dir(self.wd.path, self.sample_vhs_video_file)
 
+    def _black_intro_inputs(self):
+        return tuple(add_to_test_dir(self.wd.path, path) for path in self.edge_fixtures["black_intro_same"])
+
+    def test_allow_video_timeline_mismatch(self):
+        self._allow_video_timeline_mismatch(*self._black_intro_inputs())
+
+    def test_allow_video_timeline_mismatch_vhs(self):
+        self._allow_video_timeline_mismatch(*self._vhs_inputs())
+
+    def _allow_video_timeline_mismatch(self, file1, file2):
         interruption = generic_utils.InterruptibleProcess()
         duplicates = StaticSource(interruption)
         duplicates.add_entry("Video", file1)
@@ -386,12 +402,12 @@ class MeltIntegrationTest(MeltTestBase):
 
 
     def test_same_multiscene_video_duplicate_detection(self):
-        source, degraded = self.edge_fixtures["black_intro_same"]
-        file1 = add_to_test_dir(self.wd.path, source)
-        file2 = add_to_test_dir(self.wd.path, degraded)
+        self._same_multiscene_video_duplicate_detection(*self._black_intro_inputs(), 1280, 720)
 
-        files = [file1, file2]
+    def test_same_multiscene_video_duplicate_detection_vhs(self):
+        self._same_multiscene_video_duplicate_detection(*self._vhs_inputs(), 1920, 1080)
 
+    def _same_multiscene_video_duplicate_detection(self, file1, file2, width, height):
         interruption = generic_utils.InterruptibleProcess()
         duplicates = StaticSource(interruption)
         duplicates.add_entry("video", file1)
@@ -422,8 +438,8 @@ class MeltIntegrationTest(MeltTestBase):
 
         output_file_data = video_utils.get_video_data(output_file)
         self.assertEqual(len(output_file_data["video"]), 1)
-        self.assertEqual(output_file_data["video"][0]["height"], 720)
-        self.assertEqual(output_file_data["video"][0]["width"], 1280)
+        self.assertEqual(output_file_data["video"][0]["height"], height)
+        self.assertEqual(output_file_data["video"][0]["width"], width)
 
         self.assertEqual(len(output_file_data["audio"]), 2)
         self.assertEqual(output_file_data["audio"][0]["language"], "eng")
