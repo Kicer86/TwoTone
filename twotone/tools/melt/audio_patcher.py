@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, NamedTuple
 
-from ..utils import generic_utils, process_utils, video_utils
+from ..utils import process_utils, video_utils
 from .melt_common import AudioStreamRef
 from .track_timeline import TrackTimeline
 
@@ -167,7 +167,7 @@ class AudioPatcher:
         self.timeline = timeline
         self.workspace = timeline.workspace
         self._normalized_audio_cache: dict[
-            tuple[str, int, int | None, int | None], str
+            tuple[str, int, int | None], str
         ] = {}
 
     def reset_cache(self) -> None:
@@ -707,57 +707,28 @@ class AudioPatcher:
         self,
         source_stream: AudioStreamRef,
         desired_end_ms: int | None = None,
-        desired_start_ms: int | None = None,
     ) -> AudioStreamRef:
         """Normalize one stream without changing its playback speed."""
         source_path = source_stream.path
         ffprobe_stream_index = source_stream.ffprobe_stream_index
-        cache_key = (source_path, ffprobe_stream_index, desired_end_ms, desired_start_ms)
+        cache_key = (source_path, ffprobe_stream_index, desired_end_ms)
         cached_path = self._normalized_audio_cache.get(cache_key)
         if cached_path is not None:
             return AudioStreamRef(cached_path, 0, 0, source_stream.language)
 
-        flac_path = self.temporary_audio_path("normalized_unscaled_flac", ffprobe_stream_index)
-        self.timeline.decode_audio_stream_to_flac(
+        flac_path = self.workspace.unique_file(f"normalized_unscaled_{ffprobe_stream_index}", "flac")
+        expected_samples = self.timeline.decode_audio_stream_to_flac(
             source_stream,
             flac_path,
             sample_fmt="s32",
+            trim_end_ms=desired_end_ms,
             logger=self.logger,
         )
-
-        prepared_flac = flac_path
-        if desired_end_ms is not None:
-            if desired_start_ms is None:
-                desired_start_ms = self.timeline.source_stream_start_offset_ms(
-                    flac_path,
-                    "audio",
-                    0,
-                )
-            window_start_ms = max(0, -desired_start_ms)
-            window_end_ms = max(window_start_ms, desired_end_ms - desired_start_ms)
-            prepared_flac = self.temporary_audio_path("normalized_unscaled_trim", ffprobe_stream_index)
-            trim_filter = (
-                f"atrim=start={window_start_ms / 1000:.6f}:end={window_end_ms / 1000:.6f},"
-                "asetpts=PTS-STARTPTS"
-            )
-            process_utils.raise_on_error(
-                process_utils.start_process("ffmpeg", [
-                    "-y", "-i", flac_path, "-map", "0:a:0",
-                    "-filter:a", trim_filter,
-                    "-sample_fmt", "s32", "-c:a", "flac", prepared_flac,
-                ], show_progress=True,
-                    progress_description=(
-                        f"Trimming FLAC from {self.timeline.audio_source_description(source_stream)} "
-                        f"to {generic_utils.ms_to_time(window_start_ms)}-"
-                        f"{generic_utils.ms_to_time(window_end_ms)}"
-                    ),
-                    logger=self.logger)
-            )
 
         output_path = self.temporary_audio_path("normalized_unscaled_audio", ffprobe_stream_index)
         channel_layout = self._get_audio_channel_layout(source_stream)
         self._concat_and_encode(
-            [prepared_flac],
+            [flac_path],
             self.workspace.unique_file(
                 f"normalized_unscaled_concat_{ffprobe_stream_index}",
                 "txt",
@@ -771,5 +742,14 @@ class AudioPatcher:
             logger=self.logger,
         )
 
+        encoded = self.timeline.audio_coverage(output_path, 0)
+        if encoded.progression_error:
+            raise RuntimeError(f"Normalized audio: {encoded.progression_error}")
+        # A muxer without trailing discard signalling can expose up to
+        # one incomplete AAC access unit. Lost samples are never acceptable.
+        if not expected_samples <= encoded.sample_count < expected_samples + 1024:
+            raise RuntimeError(
+                f"Normalized audio has {encoded.sample_count} samples, expected {expected_samples}."
+            )
         self._normalized_audio_cache[cache_key] = output_path
         return AudioStreamRef(output_path, 0, 0, source_stream.language)

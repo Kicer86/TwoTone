@@ -500,7 +500,6 @@ class MeltPerformer:
                     output_stream = self.audio_patcher.prepare_normalized_unscaled_audio(
                         audio_stream,
                         desired_end_ms=trim_end_ms,
-                        desired_start_ms=desired_start_ms,
                     )
 
             entries.append(self._stream_entry("audio", output_stream, desired_start_ms))
