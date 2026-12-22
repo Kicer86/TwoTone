@@ -337,7 +337,7 @@ class AudioPatcher:
         stream_start_ms = timeline.video_to_stream_ms(video_interval.start_ms)
         stream_end_ms = timeline.video_to_stream_ms(video_interval.end_ms)
         requested_window = TimelineInterval(stream_start_ms, stream_end_ms)
-        available_start_ms = max(0, requested_window.start_ms, timeline.audio_content_start_ms)
+        available_start_ms = max(requested_window.start_ms, timeline.audio_content_start_ms)
         available_end_ms = requested_window.end_ms
         if timeline.audio_content_end_ms is not None:
             available_end_ms = min(available_end_ms, timeline.audio_content_end_ms)
@@ -352,8 +352,8 @@ class AudioPatcher:
         self.timeline.decode_audio_stream_to_flac(
             stream,
             output_path,
-            trim_start_ms=max(0, planned_source_window.available.start_ms),
-            trim_end_ms=max(0, planned_source_window.available.end_ms),
+            trim_start_ms=planned_source_window.available.start_ms,
+            trim_end_ms=planned_source_window.available.end_ms,
             normalize_to=normalize_to,
             logger=self.logger,
         )

@@ -365,6 +365,11 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
 
         self.assertEqual(offset, 471)
 
+    def test_signed_start_and_relative_end(self):
+        stream = {"start_time": "-0.750", "duration": "1.25"}
+        self.assertEqual(TrackTimeline.stream_start_offset_ms(stream), -750)
+        self.assertEqual(TrackTimeline.stream_end_offset_ms(stream), 500)
+
 
 if __name__ == "__main__":
     unittest.main()

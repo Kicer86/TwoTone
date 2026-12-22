@@ -394,7 +394,7 @@ class SourceAligner:
         audio_info = self.timeline.audio_stream_info(audio_stream)
         return VideoToAudioTimeline(
             mapping_to_video_ms=self._mapping_to_video_ms(video_stream, frame_span),
-            audio_content_start_ms=self.timeline.audio_content_start_ms(audio_info),
+            audio_content_start_ms=self.timeline.audio_content_start_ms(audio_info, audio_stream.path),
             audio_content_end_ms=self.timeline.stream_end_offset_ms(audio_info),
         )
 

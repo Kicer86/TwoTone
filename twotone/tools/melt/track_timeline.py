@@ -36,6 +36,7 @@ analysis planned with; files generated during the run are probed directly.
 import json
 import logging
 import os
+from fractions import Fraction
 from typing import Any
 
 from ..utils import files_utils, generic_utils, process_utils, video_utils
@@ -203,14 +204,19 @@ class TrackTimeline:
         return playable_duration_ms
 
     @staticmethod
-    def stream_start_offset_ms(stream: dict[str, Any] | None) -> int:
+    def _start_ms(stream: dict[str, Any] | None) -> int | None:
         if stream is None:
-            return 0
+            return None
         try:
-            start_time = float(stream.get("start_time") or 0.0)
-        except (TypeError, ValueError):
-            return 0
-        return max(0, round(start_time * 1000))
+            if "start_pts" in stream and "time_base" in stream:
+                return round(int(stream["start_pts"]) * Fraction(stream["time_base"]) * 1000)
+            return round(Fraction(stream["start_time"]) * 1000)
+        except (KeyError, ValueError, TypeError, ZeroDivisionError):
+            return None
+
+    @staticmethod
+    def stream_start_offset_ms(stream: dict[str, Any] | None) -> int:
+        return TrackTimeline._start_ms(stream) or 0
 
     @staticmethod
     def stream_end_offset_ms(stream: dict[str, Any] | None) -> int | None:
@@ -226,7 +232,10 @@ class TrackTimeline:
 
         tag_duration = stream.get("tags", {}).get("DURATION")
         if tag_duration is not None:
-            return generic_utils.time_to_ms(tag_duration)
+            value = generic_utils.time_to_ms(tag_duration)
+            if video_utils.has_duration_statistic(stream):
+                return TrackTimeline.stream_start_offset_ms(stream) + value
+            return value
 
         return None
 
@@ -296,16 +305,15 @@ class TrackTimeline:
             self._aac_priming_exposed_cache = exposed
         return self._aac_priming_exposed_cache
 
-    def audio_content_start_ms(self, stream: dict[str, Any] | None) -> int:
+    def audio_content_start_ms(self, stream: dict[str, Any] | None, path: str | None = None) -> int:
         """Audio stream's true content start (ms), priming-convention independent.
 
         On builds that expose AAC priming, the reported ``start_time`` is short by the
         encoder delay; add it back so positive-offset placement matches absorbing
-        builds.  ``stream_start_offset_ms`` clamps negatives to 0, so asR streams are
-        unaffected; only positive (asO) offsets carry the leaked frame.
+        builds. Keep signed starts until final mux placement.
         """
         base = self.stream_start_offset_ms(stream)
-        if not stream or stream.get("codec_name") != "aac":
+        if not stream or stream.get("codec_name") != "aac" or (path and not mkvmerge_preserves_start(path)):
             return base
         try:
             pad = int(stream.get("initial_padding") or 0)
@@ -317,7 +325,7 @@ class TrackTimeline:
             return base
         if not self.aac_priming_exposed():
             return base
-        return max(0, round((raw_start + pad / sample_rate) * 1000))
+        return round((raw_start + pad / sample_rate) * 1000)
 
     def decode_audio_stream_to_flac(
         self,
