@@ -202,15 +202,26 @@ class MeltPerformer:
                         default_audio_lang,
                     )
 
+                    chapters_file = None
+                    embedded_chapters = None
+                    chapter_shift = 0
+                    if group.chapter_source:
+                        if group.preparation:
+                            chapter_shift = group.preparation.clocks[group.chapter_source].to_output(0)
+                        if mkvmerge_preserves_start(group.chapter_source):
+                            chapters_file = self._extract_chapters(group.chapter_source)
+                        else:
+                            embedded_chapters = group.chapter_source
+
                     generation_args = self.build_mkvmerge_args(
                         staged_output.path,
                         streams_list_sorted,
                         attachment_refs,
                         preferred_audio,
                         prepared_streams.input_files,
-                        self._extract_chapters(group.chapter_source)
-                        if group.chapter_source
-                        else None,
+                        chapters_file,
+                        chapter_shift_ms=chapter_shift,
+                        embedded_chapters=embedded_chapters,
                     )
 
                     self.logger.info("Generating file: %s", self._display_path(output))
@@ -263,11 +274,17 @@ class MeltPerformer:
         preferred_audio: _StreamEntry | None,
         required_input_files: Iterable[str],
         chapters_file: str | None = None,
+        chapter_shift_ms: int = 0,
+        embedded_chapters: str | None = None,
     ) -> list[str]:
         generation_args: list[str] = ["-o", output_path]
         if chapters_file:
+            if chapter_shift_ms:
+                generation_args.extend(["--chapter-sync", str(chapter_shift_ms)])
             generation_args.extend(["--chapters", chapters_file])
         files_opts = {path: _MkvmergeFileOptions() for path in required_input_files}
+        if embedded_chapters:
+            files_opts.setdefault(embedded_chapters, _MkvmergeFileOptions())
         file_indices = {path: index for index, path in enumerate(files_opts)}
 
         # Collect per-file options and track order
@@ -320,7 +337,11 @@ class MeltPerformer:
             for tid, offset_ms in fo.sync_offsets.items():
                 generation_args.extend(["--sync", f"{tid}:{offset_ms}"])
 
-            generation_args.append("--no-chapters")
+            if file_path == embedded_chapters:
+                if chapter_shift_ms:
+                    generation_args.extend(["--chapter-sync", str(chapter_shift_ms)])
+            else:
+                generation_args.append("--no-chapters")
             generation_args.append(file_path)
 
         if track_order:

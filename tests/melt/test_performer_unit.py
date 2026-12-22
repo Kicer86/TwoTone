@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import subprocess
@@ -749,6 +750,35 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         performer.process_duplicates((MeltTitlePlan("test", (group,)),))
         return os.path.join(performer.output_dir, "test", "output.mkv"), plan
 
+    def test_vfr_subtitles_and_chapters_follow_the_same_origin(self):
+        performer = self._make_performer()
+        root = performer.workspace.root
+        base = os.path.join(root, "base.mkv")
+        path = os.path.join(root, "offset.mkv")
+        metadata = os.path.join(root, "chapters.txt")
+        subtitles = os.path.join(root, "cue.srt")
+        with open(metadata, "w") as file:
+            file.write(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=3500\nEND=5500\ntitle=Test\n")
+        with open(subtitles, "w") as file:
+            file.write("1\n00:00:03,600 --> 00:00:04,200\nCue\n")
+        for output, offset in ((base, 0), (path, 3)):
+            run_ffmpeg([
+                "-y", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=4",
+                "-i", subtitles, "-i", metadata, "-map", "0:v", "-map", "1:s", "-map_chapters", "2",
+                "-vf", f"setpts=PTS+{offset}/TB+gte(N\\,50)", "-fps_mode", "passthrough",
+                "-c:v", "ffv1", "-c:s", "srt", output,
+            ], expected_path=output)
+        result, _ = self._mux_timed_tracks(performer, base, path, chapters=path, subtitles=True)
+        data = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_chapters", "-show_packets",
+            "-show_entries", "packet=stream_index,pts,duration", "-of", "json", result,
+        ]))
+        self.assertEqual(float(data["chapters"][0]["start_time"]), 0.5)
+        packets = data["packets"]
+        self.assertEqual([(p["pts"], p["duration"]) for p in packets if p["stream_index"] == 1], [(600, 600)])
+        self.assertEqual([p["pts"] for p in packets if p["stream_index"] == 0],
+                         [40 * (i + (i >= 50)) for i in range(100)])
+
     def test_negative_matroska_origin_is_rebased_once(self):
         performer = self._make_performer()
         path = os.path.join(performer.workspace.root, "negative.mkv")
@@ -764,6 +794,26 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "video", 0), 0)
         self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "audio", 1), 400)
         self.assertEqual(performer.timeline.audio_coverage(result, 1).sample_count, 144000)
+
+    def test_mp4_joint_passthrough_keeps_one_origin_and_chapters(self):
+        performer = self._make_performer()
+        path = os.path.join(performer.workspace.root, "offset.mp4")
+        metadata = os.path.join(performer.workspace.root, "chapters.txt")
+        with open(metadata, "w") as file:
+            file.write(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=3500\nEND=5500\ntitle=Test\n")
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=4",
+            "-f", "lavfi", "-i", "sine=r=48000:d=1", "-i", metadata, "-map_chapters", "2",
+            "-vf", "setpts=PTS+3/TB", "-af", "asetpts=PTS+5/TB",
+            "-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "alac", path,
+        ], expected_path=path)
+        result, _ = self._mux_timed_tracks(performer, path, path, chapters=path)
+        self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "video", 0), 3000)
+        self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "audio", 1), 5000)
+        chapters = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_chapters", "-of", "json", result,
+        ]))["chapters"]
+        self.assertEqual(float(chapters[0]["start_time"]), 3.5)
 
     @parameterized.expand([("mkv", 3, 5), ("mp4", 3, 5), ("mkv", 5, 3), ("mp4", 5, 3)])
     def test_mux_relocates_audio_with_its_source_video(self, extension, video_start, audio_start):
