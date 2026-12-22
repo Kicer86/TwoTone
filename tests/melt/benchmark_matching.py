@@ -29,9 +29,10 @@ import numpy as np
 from twotone.tools.melt import frame_comparison
 from twotone.tools.melt.pair_matcher import PairMatcher
 from twotone.tools.melt.phash_cache import compute_phash
+from twotone.tools.melt.picture_geometry import Evidence, compare, describe, overlap_distance
 from twotone.tools.utils import files_utils, generic_utils, media_analysis
 
-from .benchmark_geometry import Evidence, calibrate, compare, describe, overlap_distance, rank, sequence_scores
+from .benchmark_geometry import calibrate, rank, sequence_scores
 
 
 VIDEOS = Path(__file__).resolve().parents[1] / "media" / "videos"

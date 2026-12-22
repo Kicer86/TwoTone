@@ -3,7 +3,8 @@ import unittest
 import cv2 as cv
 import numpy as np
 
-from melt.benchmark_geometry import calibrate, compare, describe, rank, sequence_scores
+from melt.benchmark_geometry import calibrate, rank, sequence_scores
+from twotone.tools.melt.picture_geometry import compare, describe
 
 
 class GeometryBenchmarkTest(unittest.TestCase):
