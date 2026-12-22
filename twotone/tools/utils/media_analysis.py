@@ -210,7 +210,20 @@ class MediaProbeResult:
             ):
                 track = tracks_by_index.get(stream.get("index"))
                 if track is not None:
-                    return track
+                    # FFmpeg writes an absolute Matroska end. Identity samples
+                    # address the video span in FFmpeg's format-relative time.
+                    try:
+                        start = Fraction(stream.get("start_time") or 0)
+                        origin = Fraction(self.data.get("format", {}).get("start_time") or 0)
+                    except (ValueError, TypeError, ZeroDivisionError):
+                        return track
+                    result = track.copy()
+                    if start != origin:
+                        result["filter_start_ms"] = round((start - origin) * 1000)
+                    tag = stream.get("tags", {}).get("DURATION")
+                    if tag and not stream.get("duration") and not video_utils.has_duration_statistic(stream):
+                        result["length"] = generic_utils.time_to_ms(tag) - round(start * 1000)
+                    return result
         return None
 
 
@@ -636,7 +649,8 @@ class MediaAnalysisSession:
                 )
             assert isinstance(duration_ms, int)
             assert fps is not None
-            target_timestamps = identity_timestamps(duration_ms, fps)
+            start_ms = primary_video.get("filter_start_ms", 0)
+            target_timestamps = tuple(start_ms + t for t in identity_timestamps(duration_ms, fps))
             sample_select = self._sample_select_expression(target_timestamps)
         else:
             target_timestamps = ()

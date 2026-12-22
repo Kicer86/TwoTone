@@ -450,6 +450,23 @@ class MediaAnalysisSessionTest(unittest.TestCase):
             "\n".join(captured.output),
         )
 
+    def test_identity_samples_use_video_span_in_filter_time(self):
+        from common import run_ffmpeg
+
+        for audio_start in (1, 5):
+            path = os.path.join(self.temp_dir.name, f"offset-{audio_start}.mkv")
+            run_ffmpeg([
+                "-y", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=3",
+                "-f", "lavfi", "-i", "sine=d=1", "-vf", "setpts=PTS+3/TB",
+                "-af", f"asetpts=PTS+{audio_start}/TB", "-fps_mode", "passthrough",
+                "-c:v", "ffv1", "-c:a", "pcm_s16le", path,
+            ], expected_path=path)
+            scan = self.session.fulfill(media_analysis.MediaAnalysisRequest(
+                path, "offset", media_analysis.MediaAnalysisFeature.IDENTITY_SAMPLES,
+            ))
+            self.assertEqual(len(scan.identity_samples), 7)
+            self.assertEqual(scan.identity_samples[-1].timestamp_ms, 5960 - min(3, audio_start) * 1000)
+
     def test_identity_samples_require_metadata_from_probe(self):
         probe = media_analysis.MediaProbeResult(
             path=os.path.realpath(self.path),

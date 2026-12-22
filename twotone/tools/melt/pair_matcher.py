@@ -172,7 +172,7 @@ class PairMatcher:
         probe = self.media_analysis.probe(path)
         if probe.error is not None:
             raise RuntimeError(probe.error)
-        video_data = probe.normalized_data["video"][0]
+        video_data = probe.primary_video_track or probe.normalized_data["video"][0]
         return MatchingSide.create(
             path,
             label,
@@ -228,8 +228,8 @@ class PairMatcher:
 
         timestamps = list(media_analysis.identity_timestamps(duration, self.lhs.fps))
         self._probe_frames()
-        lhs_timestamps = [self._nearest_frame_timestamp(self.lhs.all_frames, timestamp) for timestamp in timestamps]
-        rhs_timestamps = [self._nearest_frame_timestamp(self.rhs.all_frames, timestamp) for timestamp in timestamps]
+        lhs_timestamps = [self._nearest_frame_timestamp(self.lhs.all_frames, min(self.lhs.all_frames) + timestamp) for timestamp in timestamps]
+        rhs_timestamps = [self._nearest_frame_timestamp(self.rhs.all_frames, min(self.rhs.all_frames) + timestamp) for timestamp in timestamps]
         identity_wd = os.path.join(self.debug_wd, "identity")
         lhs_frames = self._extract_identity_samples(self.lhs, lhs_timestamps, os.path.join(identity_wd, "lhs"))
         rhs_frames = self._extract_identity_samples(self.rhs, rhs_timestamps, os.path.join(identity_wd, "rhs"))

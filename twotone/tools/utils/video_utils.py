@@ -880,6 +880,12 @@ def _seconds_to_ms(value: Any) -> int | None:
         return None
 
 
+def has_duration_statistic(stream: Mapping[str, Any]) -> bool:
+    """mkvmerge writes a span in DURATION. FFmpeg writes an absolute end."""
+    tags = stream.get("tags", {})
+    return "DURATION" in tags.get("_STATISTICS_TAGS", "").split()
+
+
 def _stream_duration_ms(stream: Mapping[str, Any]) -> int | None:
     duration_ms = _seconds_to_ms(stream.get("duration"))
     if duration_ms is not None:

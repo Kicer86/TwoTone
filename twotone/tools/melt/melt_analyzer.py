@@ -260,22 +260,26 @@ class MeltAnalyzer:
         }
         self._validate_supported_elements(raw_details, ids)
 
-        probe_details: dict[str, dict] = {}
+        probes: dict[str, media_analysis.MediaProbeResult] = {}
         for file in files:
             probe = self.media_analysis.probe(file)
             if probe.error is not None:
                 raise RuntimeError(probe.error)
-            probe_details[file] = probe.data
+            probes[file] = probe
         details_full = {
             file: video_utils.normalize_mkvmerge_data(
                 raw_details[file],
-                probe_info=probe_details[file],
+                probe_info=probes[file].data,
                 logger=self.logger,
             )
             for file in files
         }
         for file, details in details_full.items():
             details["chapters"] = raw_details[file].get("chapters", [])
+            primary = probes[file].primary_video_track
+            for track in details["tracks"].get("video", []):
+                if primary and primary.get("length") and track.get("ffprobe_stream_index") == primary["tid"]:
+                    track["length"] = primary["length"]
         attachments = {file: info["attachments"] for file, info in details_full.items()}
         tracks = {file: info["tracks"] for file, info in details_full.items()}
         return details_full, attachments, tracks
