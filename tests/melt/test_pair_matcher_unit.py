@@ -1748,6 +1748,21 @@ class PairMatcherUnitTest(unittest.TestCase):
         self.assertEqual(result[0], (3000, 3000))
         self.assertEqual(result[-1], (6000, 6000))
 
+    def test_resampled_boundary_can_verify_neighbours_on_either_side_but_not_replace_the_edge(self):
+        timestamps = list(range(0, 4040, 40))
+        pm = self._make_pm_with_frames(timestamps, timestamps)
+        pm.frame_comparison.verify_geometry = True
+
+        def matches(_context, left, right):
+            # Two interior pictures were dropped, one on each side.
+            # Only a shifted left picture would match the unrelated edge.
+            return (left, right) in {(40, 0), (520, 480), (960, 1000)}
+
+        with self._patch_verify_ctx(), \
+             patch.object(pm.frame_comparison, "boundary_content_matches", side_effect=matches):
+            result = pm.boundary_search.extrapolate_and_verify_global_linear([(1440, 1440), (4000, 4000)])
+        self.assertEqual(result[0], (480, 480))
+
     def test_verified_extrapolation_recovers_after_temporary_degradation(self):
         """A bounded blurry region must not hide matching rich content before it."""
         pm = self._make_pm_with_frames(

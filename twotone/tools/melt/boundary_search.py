@@ -6,7 +6,7 @@ from math import ceil, floor
 import numpy as np
 
 from ..utils import image_utils
-from . import frame_comparison, video_timeline
+from . import frame_comparison, matching_analysis, video_timeline
 from .frame_comparison import BoundaryVerifyContext, FrameComparison, MatchingSide
 
 
@@ -54,19 +54,10 @@ class BoundarySearch:
         verify_context = self.comparison.build_boundary_verify_context(
             matching_pairs,
         )
-        observed_pairs = np.asarray(result, dtype=float)
-        pair_slopes = [
-            (rhs2 - rhs1) / (lhs2 - lhs1)
-            for index, (lhs1, rhs1) in enumerate(observed_pairs)
-            for lhs2, rhs2 in observed_pairs[index + 1:]
-            if lhs2 != lhs1
-        ]
-        if not pair_slopes:
+        prediction = matching_analysis.timestamp_predictor(result)
+        if prediction is None:
             return result
-        slope = float(np.median(pair_slopes))
-        intercept = float(np.median(
-            observed_pairs[:, 1] - slope * observed_pairs[:, 0]
-        ))
+        slope, intercept = prediction
 
         lhs_timestamps = sorted(self.lhs.all_frames)
         rhs_timestamps = sorted(self.rhs.all_frames)
@@ -191,17 +182,23 @@ class BoundarySearch:
         ]
         samples.append((boundary_lhs_time, boundary_rhs_time))
 
+        # A rate conversion can drop the predicted image on either side.
+        # Move only one image at a time within the same jitter limit. At
+        # the actual edge always verify the predicted base image itself.
+        deltas = sorted(range(-jitter, jitter + 1), key=abs)
+        probes = []
+        lhs_frame_ms = 1000 / self.lhs.fps
+        for index, (l, r) in enumerate(samples):
+            positions = [(l, r + delta * rhs_frame_ms) for delta in deltas]
+            if self.comparison.verify_geometry and index < len(samples) - 1:
+                positions.extend((l + delta * lhs_frame_ms, r) for delta in deltas if delta)
+            probes.append(positions)
+
         lhs_samples = video_timeline.resolve_samples(
-            lhs_timestamps,
-            [lhs_time for lhs_time, _ in samples],
+            lhs_timestamps, (l for positions in probes for l, _ in positions),
         )
         rhs_samples = video_timeline.resolve_samples(
-            rhs_timestamps,
-            [
-                rhs_time + delta * rhs_frame_ms
-                for _, rhs_time in samples
-                for delta in range(-jitter, jitter + 1)
-            ],
+            rhs_timestamps, (r for positions in probes for _, r in positions),
         )
         boundary_round = floor if direction < 0 else ceil
         lhs_samples.update(video_timeline.resolve_samples(
@@ -243,10 +240,7 @@ class BoundarySearch:
                 # prove that the divergent gap before it is shared content.
                 break
             matched_pair = self._shared_content_at_prediction(
-                verify_context,
-                rhs_time,
-                lhs_sample.image_ms,
-                rhs_samples,
+                verify_context, probes[sample_index], lhs_samples, rhs_samples,
             )
             if matched_pair is not None and gap_samples <= MAX_BOUNDARY_GAP_MISSES:
                 best = lhs_sample.presentation_ms, rhs_sample.presentation_ms
@@ -278,20 +272,15 @@ class BoundarySearch:
     def _shared_content_at_prediction(
         self,
         verify_context: BoundaryVerifyContext,
-        rhs_time: float,
-        lhs_timestamp: int,
+        positions: list[tuple[float, float]],
+        lhs_samples: dict[float, video_timeline.PresentationSample],
         rhs_samples: dict[float, video_timeline.PresentationSample],
     ) -> tuple[int, int] | None:
-        jitter = BOUNDARY_PREDICTION_JITTER_FRAMES
-        rhs_frame_ms = 1000 / self.rhs.fps
-        for delta in sorted(range(-jitter, jitter + 1), key=abs):
-            candidate = rhs_samples.get(rhs_time + delta * rhs_frame_ms)
-            if candidate is not None and self.comparison.boundary_content_matches(
-                verify_context,
-                lhs_timestamp,
-                candidate.image_ms,
-            ):
-                return lhs_timestamp, candidate.image_ms
+        for left, right in positions:
+            lhs = lhs_samples.get(left)
+            rhs = rhs_samples.get(right)
+            if lhs and rhs and self.comparison.boundary_content_matches(verify_context, lhs.image_ms, rhs.image_ms):
+                return lhs.image_ms, rhs.image_ms
         return None
 
     def _is_recovery_boundary_match(

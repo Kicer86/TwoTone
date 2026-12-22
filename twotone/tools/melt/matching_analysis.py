@@ -142,6 +142,24 @@ def describe_discontinuity_regions(
     return tuple(descriptions)
 
 
+def timestamp_predictor(pairs: list[tuple[int, int]]) -> tuple[float, float] | None:
+    """Robust timestamp prediction from observations, independent of declared rates."""
+    observed_pairs = np.asarray(pairs, dtype=float)
+    pair_slopes = [
+        (rhs2 - rhs1) / (lhs2 - lhs1)
+        for index, (lhs1, rhs1) in enumerate(observed_pairs)
+        for lhs2, rhs2 in observed_pairs[index + 1:]
+        if lhs2 != lhs1
+    ]
+    if not pair_slopes:
+        return None
+    slope = float(np.median(pair_slopes))
+    intercept = float(np.median(
+        observed_pairs[:, 1] - slope * observed_pairs[:, 0]
+    ))
+    return slope, intercept
+
+
 def calculate_ratio(pairs: list[tuple[int, int]]) -> float:
     ratios = [
         (right[0] - left[0]) / (right[1] - left[1])
