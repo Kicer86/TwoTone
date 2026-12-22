@@ -72,6 +72,54 @@ class PairMatcherUnitTest(unittest.TestCase):
         )
         return pm
 
+    def _scene_samples(self, pm, left, right):
+        """Generate textured scene images with known identity, independent of PTS."""
+        rng = np.random.default_rng(42)
+        images = [rng.integers(0, 256, (180, 320), np.uint8) for _ in range(8)]
+        images.append(cv.GaussianBlur(images[1], (3, 3), 0.6))
+        for side, scenes in ((pm.lhs, left), (pm.rhs, right)):
+            for index, (ts, identity) in enumerate(scenes):
+                path = os.path.join(side.normalized_dir, f"{ts}.png")
+                self.assertTrue(cv.imwrite(path, images[identity]))
+                frame = {"frame_id": index, "path": path}
+                side.all_frames[ts] = frame
+                side.normalized_frames[ts] = frame
+        return pm._match_key_frames(pm.lhs.normalized_frames, pm.rhs.normalized_frames)
+
+    def test_intermission_survives_global_outlier_filter_but_is_not_certified(self):
+        pm = self._make_pair_matcher()
+        left = [(3000 * i, i) for i in range(7)]
+        right = [(t if i < 4 else t + 600000, i) for t, i in left]
+        expected = [(a, b) for (a, _), (b, _) in zip(left, right)]
+        self.assertNotEqual(pm._reject_outliers(expected), expected)
+        pairs = self._scene_samples(pm, left, right)
+        self.assertEqual(pairs, expected)
+        self.assertEqual(pm.discovery.runs, (tuple(expected[:4]), tuple(expected[4:])))
+        self.assertIn("multiple ordered runs", pm._certify_global_linear(pairs, [], [])[1])
+
+    def test_ordered_sequence_beats_a_perfect_but_misplaced_copy(self):
+        pm = self._make_pair_matcher()
+        left = [(3000 * i, i) for i in range(6)]
+        right = [(t, 8 if i == 1 else i) for t, i in left] + [(26000, 1)]
+        pairs = self._scene_samples(pm, left, right)
+        self.assertIn((3000, 3000), pairs)
+        self.assertNotIn((3000, 26000), pairs)
+
+    def test_repeated_sequence_cannot_be_certified_as_one_offset(self):
+        pm = self._make_pair_matcher()
+        left = [(3000 * i, i) for i in range(5)]
+        right = left + [(t + 30000, i) for t, i in left]
+        pairs = self._scene_samples(pm, left, right)
+        self.assertEqual(len(pm.discovery.alternative), 5)
+        self.assertIn("ambiguous", pm._certify_global_linear(pairs, [], [])[1])
+
+    def test_held_picture_cannot_supply_independent_anchors(self):
+        pm = self._make_pair_matcher()
+        scenes = [(3000 * i, 0) for i in range(7)]
+        pairs = self._scene_samples(pm, scenes, scenes)
+        self.assertEqual(len(pairs), 1)
+        self.assertIn("only 1 matched pair", pm._certify_global_linear(pairs, [], [])[1])
+
     @staticmethod
     def _validate(result: SegmentsMappingResult) -> None:
         """Apply the default melt acceptance check to a matcher result."""

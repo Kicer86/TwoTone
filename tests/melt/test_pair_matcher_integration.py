@@ -180,14 +180,14 @@ class DiscontinuityContentTest(unittest.TestCase):
         # the interval, but must never erase verified common content at its edge.
         make_pairs = pm._make_pairs
 
-        def seed_initial_pairs(*args):
-            if matching.call_count == 1:
+        def seed_initial_pairs(*args, initial=False):
+            if initial:
                 return pairs
             else:
                 return make_pairs(*args)
 
         with patch.object(pm, '_detect_scenes', return_value=([l for l, _ in pairs], [r for _, r in pairs])), \
-             patch.object(pm, '_make_pairs', side_effect=seed_initial_pairs) as matching, \
+             patch.object(pm, '_make_pairs', side_effect=seed_initial_pairs), \
              patch('twotone.tools.melt.pair_matcher.DebugRoutines'):
             result = pm.create_segments_mapping()
         self.assertTrue(result.content_discontinuities)
@@ -592,6 +592,8 @@ class PairMatcherIntegrationTest(MeltTestBase):
         self.assertEqual(result.relation, MappingRelation.GLOBAL_LINEAR)
         self.assertEqual({rhs - lhs for lhs, rhs in result.mapping}, {0})
 
+        self.assertEqual(result.mapping[0], (0, 0))
+        self.assertEqual(result.mapping[-1], (max(pair_matcher.lhs.all_frames), max(pair_matcher.rhs.all_frames)))
         coverage = matching_analysis.coverage_summary(
             result.mapping,
             video_utils.get_video_duration(file1_path),

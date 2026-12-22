@@ -12,13 +12,14 @@ from sklearn.linear_model import LinearRegression, RANSACRegressor
 from tqdm import tqdm
 
 from ..utils import generic_utils, image_utils, media_analysis
-from . import debug_routines, frame_comparison, matching_analysis, video_timeline
+from . import debug_routines, frame_comparison, matching_analysis, sample_retrieval, video_timeline
 from .boundary_search import BoundarySearch
 from .debug_routines import DebugRoutines
 from .frame_comparison import FrameComparison, MatchingSide
 from .matching_analysis import Discontinuity, DiscontinuityGroup
 from .melt_cache import MeltCache
 from .melt_common import FrameInfo, FrameSpan, FramesInfo
+from .ordered_matching import Candidate, Discovery, discover
 from .phash_cache import PhashCache
 
 GlobalLinearDiscontinuityReport = matching_analysis.GlobalLinearDiscontinuityReport
@@ -80,6 +81,7 @@ class SegmentsMappingResult(NamedTuple):
     timing_discontinuity_debug_path: str | None = None
     # Why the matched pairs support no relation (``UNRESOLVED`` only).
     unresolved_reason: str | None = None
+    discovery: Discovery = Discovery()
 
     # Track alignment needs only the extent of each decoded timeline; the
     # per-frame caches above serve diagnostics.
@@ -137,6 +139,7 @@ class PairMatcher:
         self.interruption = interruption
         self.wd = os.path.join(wd, "pair_matcher")
         self.logger = logger
+        self.discovery = Discovery()
         self.cache = cache
         self.media_analysis = media_analysis_session
         lhs_wd = os.path.join(self.wd, "lhs")
@@ -456,6 +459,7 @@ class PairMatcher:
             ),
             timing_discontinuity_debug_path=timing_discontinuity_debug_path,
             unresolved_reason=unresolved_reason,
+            discovery=self.discovery,
         )
 
     def _log_relation_diagnostics(self, matching_pairs: list[tuple[int, int]]) -> None:
@@ -667,7 +671,7 @@ class PairMatcher:
     ) -> list[tuple[int, int]]:
         """Match the initially selected scene frames."""
         self.logger.info("Matching scene samples")
-        matching_pairs = self._make_pairs(lhs_key_frames, rhs_key_frames)
+        matching_pairs = self._make_pairs(lhs_key_frames, rhs_key_frames, initial=True)
         matching_pairs = sorted(set(matching_pairs))
         if not matching_pairs:
             raise RuntimeError("No matching pairs found between the two files")
@@ -684,13 +688,45 @@ class PairMatcher:
                 ))
         return matching_pairs
 
-    def _make_pairs(self, lhs: FramesInfo, rhs: FramesInfo) -> list[tuple[int, int]]:
-        # Pipeline
-        lhs_all = self.lhs.normalized_frames
-        rhs_all = self.rhs.normalized_frames
+    def _make_pairs(self, lhs: FramesInfo, rhs: FramesInfo, *, initial: bool = False) -> list[tuple[int, int]]:
         lhs = frame_comparison.filter_low_detail(lhs)
         rhs = frame_comparison.filter_low_detail(rhs)
+        left = sample_retrieval.distinct_samples(lhs, self.phash)
+        right = sample_retrieval.distinct_samples(rhs, self.phash)
+        candidates = sample_retrieval.hash_candidates(left, right, self.phash)
+        if not initial:
+            return self._precision_pairs(lhs, rhs, self._build_initial_candidates(candidates))
 
+        # Discover before fitting any line. Where multiple good matches
+        # compete for one scene, prefer the supported sequence over a
+        # locally better hash. Keep the existing five-frame adjustment for
+        # well-supported single runs.
+        strong = [c for c in candidates if c.distance <= frame_comparison.MIN_PHASH_CUTOFF]
+        # Include the nearest proposal even on degraded shots. Its distance
+        # can trigger geometric verification but never certify a run.
+        nearest: dict[int, Candidate] = {}
+        for candidate in candidates:
+            nearest.setdefault(candidate.left, candidate)
+        ordered = discover(list(set(strong).union(nearest.values())))
+        competing = len(strong) > len({c.left for c in strong}) or len(strong) > len({c.right for c in strong})
+        checked: dict[tuple[int, int], int | None] = {}
+        if len(ordered.runs) > 1 or ordered.alternative or competing:
+            verified = sample_retrieval.verify_samples(left, right, candidates, checked, self.logger)
+            if len(verified.pairs) >= 4 or verified.alternative and len(verified.pairs) >= 2:
+                # A global hash outlier filter can discard a true but degraded
+                # copy even after the sequence resolves a repeated scene.
+                self.discovery = verified
+                return verified.pairs
+
+        precise = self._precision_pairs(lhs, rhs, self._build_initial_candidates(candidates))
+        self.discovery = Discovery((tuple(precise),)) if precise else Discovery()
+        return precise
+
+    def _precision_pairs(
+        self, lhs: FramesInfo, rhs: FramesInfo, initial: list[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        lhs_all = self.lhs.normalized_frames
+        rhs_all = self.rhs.normalized_frames
         if not lhs or not rhs:
             return []
 
@@ -701,7 +737,6 @@ class PairMatcher:
             lhs_all,
             rhs_all,
         )
-        initial = self._build_initial_candidates(lhs, rhs)
         log_pairs("Initial candidates:        ", initial)
 
         stable = self._reject_outliers(initial)
@@ -755,35 +790,19 @@ class PairMatcher:
 
         return consistent
 
-    def _build_initial_candidates(self, lhs: FramesInfo, rhs: FramesInfo) -> list[tuple[int, int]]:
-        all_matches = self._build_matches(lhs, rhs)
-
+    @staticmethod
+    def _build_initial_candidates(candidates: list[Candidate]) -> list[tuple[int, int]]:
         used_lhs = set()
         used_rhs = set()
         pairs = []
 
-        for distance, lhs_ts, rhs_ts in all_matches:
+        for lhs_ts, rhs_ts, _ in sorted(candidates, key=lambda c: c.distance):
             if lhs_ts not in used_lhs and rhs_ts not in used_rhs:
                 pairs.append((lhs_ts, rhs_ts))
                 used_lhs.add(lhs_ts)
                 used_rhs.add(rhs_ts)
 
         return sorted(pairs)
-
-    def _build_matches(self, lhs: FramesInfo, rhs: FramesInfo) -> list[tuple[int, int, int]]:
-        lhs_items = list(lhs.items())
-        rhs_items = list(rhs.items())
-
-        all_matches = []
-        for lhs_ts, lhs_info in lhs_items:
-            lhs_hash = self.phash.get(frame_comparison.extracted_path(lhs_info))
-            for rhs_ts, rhs_info in rhs_items:
-                rhs_hash = self.phash.get(frame_comparison.extracted_path(rhs_info))
-                distance = abs(lhs_hash - rhs_hash)
-                all_matches.append((distance, lhs_ts, rhs_ts))
-
-        all_matches.sort()
-        return all_matches
 
     def _best_phash_match(
         self,
@@ -884,17 +903,10 @@ class PairMatcher:
         # At least one available match before the current pair is required.
         # Sparse or irregular PTS can leave one side with only one or two
         # earlier frames even though the other side has the full three.
-        lhs_frames = {l: lhs_pool[l] for l in lhs_three}
-        rhs_frames = {r: rhs_pool[r] for r in rhs_three}
-        matches = self._build_matches(lhs_frames, rhs_frames)
-
-        if len(matches) > 0:
-            best_match = matches[0][0]
-
-            if best_match <= cutoff:
-                return True
-
-        return False
+        return any(
+            frame_comparison.phash_distance(self.phash, lhs_pool[l], rhs_pool[r]) <= cutoff
+            for l in lhs_three for r in rhs_three
+        )
 
     def _three_before(self, timestamps: list[int], target: int) -> list[int]:
         timestamps = sorted(timestamps)
@@ -1156,6 +1168,11 @@ class PairMatcher:
         not support one), the timing discontinuities and the content
         discontinuities local scene evidence could not resolve.
         """
+        if self.discovery.alternative:
+            return matching_pairs, "ambiguous ordered image sequences", (), ()
+        if len(self.discovery.runs) > 1:
+            return matching_pairs, "multiple ordered runs separated by edits", (), ()
+
         fit = self._fit_global_linear(matching_pairs)
         if not isinstance(fit, GlobalLinearFit):
             return matching_pairs, fit, (), ()
