@@ -32,6 +32,7 @@ from .melt_common import (
 from .melt_plan import MeltGroupPlan, MeltTitlePlan
 from .pair_matcher import PairMatcher
 from .streams_picker import StreamsPicker
+from .track_timeline import TrackTimeline
 
 
 class UnsupportedMeltInputError(RuntimeError):
@@ -624,9 +625,15 @@ class MeltAnalyzer:
         )
         self._print_attachments_details(ids, picked_attachments)
 
+        timeline = TrackTimeline(self.workspace, self.logger, self.media_analysis)
+        timeline.set_input_file_ids(ids)
+        preparation = timeline.plan_preparation(
+            video_streams, audio_streams, subtitle_streams, alignment_paths, chapter_source,
+        )
         # Prepare plan entity
         return replace(
             group,
+            preparation=preparation,
             video_streams=tuple(video_streams),
             audio_streams=tuple(audio_streams),
             subtitle_streams=tuple(subtitle_streams),

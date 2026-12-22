@@ -38,11 +38,11 @@ import logging
 import os
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any
+from typing import Any, Literal, Sequence
 
 from ..utils import files_utils, generic_utils, process_utils, video_utils
 from ..utils.media_analysis import MediaAnalysisSession
-from .melt_common import AudioStreamRef
+from .melt_common import AudioStreamRef, SubtitleStreamRef, VideoStreamRef
 
 # Containers whose stream start offsets mkvmerge preserves on remux.
 _MKVMERGE_PRESERVES_START_EXTENSIONS = frozenset({".mkv", ".mk3d", ".mka", ".webm"})
@@ -53,6 +53,36 @@ _AAC_LC_SAMPLES_PER_PACKET = 1024
 def mkvmerge_preserves_start(path: str) -> bool:
     """Whether mkvmerge keeps the stream start offsets of *path* on remux."""
     return os.path.splitext(path)[1].lower() in _MKVMERGE_PRESERVES_START_EXTENSIONS
+
+
+@dataclass(frozen=True)
+class FileClock:
+    """The first picture is the common origin for every stream in a file."""
+
+    video_start_ms: int
+    output_start_ms: int
+
+    def to_output(self, source_ms: int) -> int:
+        return source_ms - self.video_start_ms + self.output_start_ms
+
+    def to_source(self, output_ms: int) -> int:
+        return output_ms - self.output_start_ms + self.video_start_ms
+
+
+@dataclass(frozen=True)
+class StreamPreparation:
+    original: VideoStreamRef | AudioStreamRef | SubtitleStreamRef
+    operation: Literal["direct", "shift", "normalize", "align"]
+    reason: str
+    verification: str
+    trim_end_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class PreparationPlan:
+    clocks: dict[str, FileClock]
+    streams: tuple[StreamPreparation, ...]
+    native_sync_ms: dict[str, int]
 
 
 @dataclass(frozen=True)
@@ -138,6 +168,120 @@ class TrackTimeline:
 
     def audio_stream_info(self, stream: AudioStreamRef) -> dict[str, Any] | None:
         return self.stream_info(stream.path, "audio", stream.ffprobe_stream_index)
+
+    def plan_preparation(
+        self,
+        video: Sequence[VideoStreamRef],
+        audio: Sequence[AudioStreamRef],
+        subtitles: Sequence[SubtitleStreamRef],
+        alignment_paths: set[str],
+        chapter_source: str | None,
+    ) -> PreparationPlan:
+        """Metadata only. No convention probe or derivative before confirmation."""
+        base = video[0]
+        selected: list[VideoStreamRef | AudioStreamRef | SubtitleStreamRef] = [*video, *audio, *subtitles]
+        paths = {ref.path for ref in selected}
+        if chapter_source:
+            paths.add(chapter_source)
+        origins: dict[str, int] = {}
+        unknown = set()
+        for path in paths:
+            primary = next((
+                s for s in self.media_info(path).get("streams", [])
+                if s.get("codec_type") == "video"
+                and not s.get("disposition", {}).get("attached_pic")
+                and (path != base.path or s.get("index") == base.ffprobe_stream_index)
+            ), None)
+            start_ms = self._start_ms(primary)
+            if start_ms is None:
+                unknown.add(path)
+            origins[path] = start_ms or 0
+        # An absent origin supplies no evidence for a cross-file shift.
+        if base.path in unknown:
+            unknown.update(paths)
+        for path in unknown:
+            origins[path] = origins[base.path]
+
+        # Keep the base placement. If a selected stream would start before
+        # zero, move the whole group together, including chapters.
+        output_start = origins[base.path]
+        base_ends = []
+        starts: dict[tuple[str, int], int] = {}
+        for kind, refs in (("video", video), ("audio", audio), ("subtitle", subtitles)):
+            for ref in refs:
+                if ref.path in alignment_paths:
+                    continue
+                stream = self.stream_info(ref.path, kind, ref.ffprobe_stream_index)
+                start = self._start_ms(stream)
+                if start is not None:
+                    starts[ref.path, ref.ffprobe_stream_index] = start
+                    # mov_text can have a zero-based empty sample before
+                    # the first cue. It is not a request for a leading gap.
+                    if kind != "subtitle" or not stream or stream.get("codec_name") != "mov_text":
+                        output_start = max(output_start, origins[ref.path] - start)
+                if kind != "subtitle" and ref.path == base.path:
+                    end = self.stream_end_offset_ms(stream)
+                    if end is not None:
+                        base_ends.append(end)
+        clocks = {path: FileClock(origin, output_start) for path, origin in origins.items()}
+        steps = []
+        for ref in selected:
+            path = ref.path
+            if path in alignment_paths:
+                steps.append(StreamPreparation(ref, "align", "use verified frame mapping", "video scan and track processing"))
+                continue
+            clock = clocks[path]
+            if isinstance(ref, AudioStreamRef):
+                limit = clock.to_source(clocks[base.path].to_output(max(base_ends))) if base_ends and path not in unknown else None
+                normalization = self.audio_preparation(ref, base.path, limit)
+                if normalization:
+                    steps.append(normalization)
+                    continue
+            if path in unknown or base.path in unknown:
+                steps.append(StreamPreparation(ref, "direct", "unknown video origin, retain source timestamps", "metadata"))
+            elif clock.to_output(0) or not mkvmerge_preserves_start(path):
+                steps.append(StreamPreparation(ref, "shift", "restore relative timestamps", "metadata"))
+            else:
+                steps.append(StreamPreparation(ref, "direct", "preserve container timestamps", "metadata"))
+
+        # mkvmerge rebases negative Matroska timestamps even when the
+        # earliest track is omitted. Its MP4 reader instead subtracts the
+        # first *selected* native start, preserving delays within that set.
+        native_origins = {}
+        for step in steps:
+            if step.operation not in ("direct", "shift"):
+                continue
+            path = step.original.path
+            if mkvmerge_preserves_start(path):
+                start = self._start_ms(self.media_info(path).get("format"))
+                native_origins[path] = min(0, start or 0)
+            elif path.lower().endswith((".mp4", ".mov", ".m4v")):
+                start = starts.get((path, step.original.ffprobe_stream_index))
+                if start is not None:
+                    native_origins[path] = min(start, native_origins.get(path, start))
+        return PreparationPlan(
+            clocks, tuple(steps),
+            {path: clocks[path].to_output(start) for path, start in native_origins.items()},
+        )
+
+    def audio_preparation(
+        self, ref: AudioStreamRef, base_path: str, limit: int | None,
+    ) -> StreamPreparation | None:
+        if ref.path == base_path and mkvmerge_preserves_start(base_path):
+            return None
+        reasons = []
+        reason = self.audio_mkvmerge_normalization_reason(ref)
+        if reason:
+            reasons.append(reason)
+        trim_end = None
+        if ref.path != base_path and limit is not None:
+            end = self.source_stream_end_offset_ms(ref.path, "audio", ref.ffprobe_stream_index)
+            if end is not None and end > limit:
+                trim_end = limit
+                reasons.append(f"trimming to the output timeline at {generic_utils.ms_to_time(limit)}")
+        if reasons:
+            return StreamPreparation(ref, "normalize", " and ".join(reasons), "audio scan and FLAC decode", trim_end)
+        return None
 
     def decoded_audio_duration_ms(self, path: str, ffprobe_stream_index: int) -> int:
         coverage = self.audio_coverage(path, ffprobe_stream_index)

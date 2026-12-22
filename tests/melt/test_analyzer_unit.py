@@ -578,6 +578,13 @@ class MeltAnalyzerTest(TwoToneTestCase):
             f"INFO:{self.logger.name}:  input #2: {second_input}",
         ])
 
+    def _mock_timing_probes(self):
+        probe = patch.object(self.media_analysis, "probe", side_effect=lambda path: media_analysis.MediaProbeResult(
+            path, {"streams": [{"codec_type": "video", "index": 0, "start_time": "1.25"}]}, None,
+        ))
+        probe.start()
+        self.addCleanup(probe.stop)
+
     @parameterized.expand([
         ("content_mismatch_without_flag", "Video content mismatch", False),
         ("content_mismatch_with_flag", "Video content mismatch", True),
@@ -597,6 +604,7 @@ class MeltAnalyzerTest(TwoToneTestCase):
             subtitle_path: {"video": [{"tid": 0, "length": 6000}], "audio": [], "subtitle": []},
         }
         details = {path: {"tracks": value, "attachments": []} for path, value in tracks.items()}
+        self._mock_timing_probes()
         self.analyzer.allow_video_timeline_mismatch = allow_video_timeline_mismatch
 
         with patch.object(self.analyzer, "_probe_inputs", return_value=(details, {base_path: [], subtitle_path: []}, tracks)), \
@@ -644,6 +652,7 @@ class MeltAnalyzerTest(TwoToneTestCase):
             },
         }
         details = {path: {"tracks": value, "attachments": []} for path, value in tracks.items()}
+        self._mock_timing_probes()
         self.analyzer.allow_video_timeline_mismatch = True
 
         with patch.object(
@@ -706,6 +715,7 @@ class MeltAnalyzerTest(TwoToneTestCase):
             },
         }
         details = {path: {"tracks": value, "attachments": []} for path, value in tracks.items()}
+        self._mock_timing_probes()
         self.analyzer.allow_video_timeline_mismatch = True
         group = MeltGroupPlan(
             input_files=MeltInputFiles(
