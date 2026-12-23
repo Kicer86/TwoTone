@@ -21,6 +21,7 @@ from .melt_cache import MeltCache
 from .melt_common import FrameInfo, FrameSpan, FramesInfo
 from .ordered_matching import Candidate, Discovery, Pair, discover
 from .phash_cache import PhashCache
+from .regional_matching import RegionalMapping, RegionalSearch
 
 GlobalLinearDiscontinuityReport = matching_analysis.GlobalLinearDiscontinuityReport
 
@@ -82,6 +83,7 @@ class SegmentsMappingResult(NamedTuple):
     # Why the matched pairs support no relation (``UNRESOLVED`` only).
     unresolved_reason: str | None = None
     discovery: Discovery = Discovery()
+    regional: RegionalMapping | None = None
 
     # Track alignment needs only the extent of each decoded timeline; the
     # per-frame caches above serve diagnostics.
@@ -417,6 +419,15 @@ class PairMatcher:
         global_linear_fit = fit if isinstance(fit, GlobalLinearFit) else None
         unresolved_reason = fit if isinstance(fit, str) else None
 
+        search = RegionalSearch(self.frame_comparison, lhs_analysis.timeline, rhs_analysis.timeline)
+        regional = search.analyze(
+            matching_pairs, self.discovery, content_discontinuities, timing_discontinuities,
+            certified=global_linear_fit is not None,
+        )
+        if regional.local_edits:
+            global_linear_fit = None
+            unresolved_reason = unresolved_reason or "local sequence evidence of an internal edit"
+
         relation = (
             MappingRelation.GLOBAL_LINEAR
             if global_linear_fit is not None
@@ -436,6 +447,7 @@ class PairMatcher:
             matching_pairs = self.boundary_search.extrapolate_and_verify_global_linear(
                 matching_pairs,
             )
+            regional = search.with_boundaries(regional, matching_pairs, self.boundary_search.support)
             debug.dump_matches(matching_pairs, "after verified global-linear extrapolation")
         if unresolved_reason is not None:
             self.logger.info("Mapping relation unresolved: %s", unresolved_reason)
@@ -460,6 +472,7 @@ class PairMatcher:
             timing_discontinuity_debug_path=timing_discontinuity_debug_path,
             unresolved_reason=unresolved_reason,
             discovery=self.discovery,
+            regional=regional,
         )
 
     def _log_relation_diagnostics(self, matching_pairs: list[tuple[int, int]]) -> None:

@@ -33,6 +33,64 @@ def _validate(result) -> None:
 class DiscontinuityContentTest(unittest.TestCase):
     """Same anchor residuals, different actual content around the suspect pair."""
 
+    def test_refine_both_outer_edges_between_walk_samples(self):
+        rng = np.random.default_rng(42)
+        frames = [cv.resize(rng.integers(0, 256, (45, 80), dtype=np.uint8),
+                            (320, 180), interpolation=cv.INTER_NEAREST) for _ in range(200)]
+        matcher = self._make_content_matcher(frames[:150], frames[150:167] + frames[17:131] + frames[167:186])
+        anchors = [i * 40 for i in (38, 63, 88, 113)]
+        with patch.object(matcher, "_detect_scenes", return_value=(anchors, anchors)), \
+             patch.object(matcher, "_make_pairs", return_value=list(zip(anchors, anchors))):
+            result = matcher.create_segments_mapping()
+        self.assertEqual(result.mapping[0], (680, 680))
+        self.assertEqual(result.mapping[-1], (5200, 5200))
+        region, = result.regional.regions
+        self.assertEqual(region.start.at_ms, (680, 680))
+        self.assertEqual(region.end.at_ms, (5240, 5240))
+        self.assertEqual(region.observations, tuple(zip(anchors, anchors)))
+
+    @parameterized.expand(["lhs_only", "rhs_only", "replaced", "opposing", "static", "black"])
+    def test_localize_edits_between_sparse_anchors(self, case):
+        rng = np.random.default_rng(42)
+        frames = [cv.resize(rng.integers(0, 256, (45, 80), dtype=np.uint8),
+                            (320, 180), interpolation=cv.INTER_NEAREST) for _ in range(152)]
+        lhs = frames[:150]
+        if case in ("static", "black"):
+            still = frames[0] if case == "static" else np.zeros_like(frames[0])
+            lhs[8:24] = [still] * 16
+        rhs = lhs[:15] + lhs[16:]
+        expected = [("lhs_only", (600, 600), (640, 600))]
+        if case == "rhs_only":
+            lhs, rhs = rhs, lhs
+            expected = [("rhs_only", (600, 600), (600, 640))]
+        elif case == "replaced":
+            rhs = lhs[:135] + frames[150:] + lhs[137:]
+            expected = [("replaced", (5400, 5400), (5480, 5480))]
+        elif case == "opposing":
+            rhs.insert(22, frames[150])
+            expected.append(("rhs_only", (920, 880), (920, 920)))
+        pairs = [(0, 0)] + [((i + len(lhs) - 150) * 40, (i + len(rhs) - 150) * 40)
+                            for i in (30, 60, 90, 120, 149)]
+        pm = self._make_content_matcher(lhs, rhs)
+        with patch.object(pm, "_detect_scenes", return_value=tuple(map(list, zip(*pairs)))), \
+             patch.object(pm, "_make_pairs", return_value=pairs):
+            result = pm.create_segments_mapping()
+        self.assertEqual(result.relation, MappingRelation.UNRESOLVED)
+        with self.assertRaises(RuntimeError):
+            _validate(result)
+        evidence = result.regional
+        self.assertLessEqual(sum(map(len, evidence.inspected)), 512)
+        if case in ("static", "black"):
+            self.assertEqual([gap.kind for gap in evidence.gaps], ["unresolved"])
+            self.assertEqual(evidence.regions[0].end.status, "unresolved")
+        else:
+            self.assertEqual([(g.kind, g.start_ms, g.end_ms) for g in evidence.gaps], expected)
+            self.assertEqual(evidence.clock.tempo, 1)
+            for a, b, gap in zip(evidence.regions, evidence.regions[1:], evidence.gaps):
+                self.assertEqual(a.end.at_ms, gap.start_ms)
+                self.assertEqual(b.start.at_ms, gap.end_ms)
+                self.assertEqual((a.end.status, b.start.status), ("observed", "observed"))
+
     @parameterized.expand([
         (case, reverse)
         for case in ("false_match", "false_match_flat_sample", "opposite_edits", "sparse_cut",
