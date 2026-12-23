@@ -1,6 +1,7 @@
 """Pure calculations over matched video timestamps and frame coordinates."""
 
 import logging
+from collections.abc import Sequence
 from typing import NamedTuple, TypedDict
 
 import numpy as np
@@ -142,7 +143,7 @@ def describe_discontinuity_regions(
     return tuple(descriptions)
 
 
-def timestamp_predictor(pairs: list[tuple[int, int]]) -> tuple[float, float] | None:
+def timestamp_predictor(pairs: Sequence[tuple[float, float]]) -> tuple[float, float] | None:
     """Robust timestamp prediction from observations, independent of declared rates."""
     observed_pairs = np.asarray(pairs, dtype=float)
     pair_slopes = [
