@@ -1,6 +1,7 @@
 """Content-aware boundary algorithms for melt frame mappings."""
 
 import logging
+from bisect import bisect_left, bisect_right
 from math import ceil, floor
 
 import numpy as np
@@ -8,6 +9,7 @@ import numpy as np
 from ..utils import image_utils
 from . import frame_comparison, matching_analysis, video_timeline
 from .frame_comparison import BoundaryVerifyContext, FrameComparison, MatchingSide
+from .ordered_matching import Pair
 
 
 # One isolated miss may be pHash noise.  More misses require sustained rich
@@ -37,6 +39,9 @@ class BoundarySearch:
         self.lhs = lhs
         self.rhs = rhs
         self.comparison = comparison
+        # Predicted placement -> actual decoded pictures, including jitter
+        # corrections and held images. Never feed these back into the fit.
+        self.support: dict[Pair, Pair] = {}
 
     def extrapolate_and_verify_global_linear(
         self,
@@ -47,6 +52,7 @@ class BoundarySearch:
         Callers pass pairs that already passed global-linear certification.
         The boundary predictor is fitted to these pairs' observed timestamps.
         """
+        self.support.clear()
         result = sorted(matching_pairs)
         if len(result) < 2:
             return result
@@ -220,7 +226,8 @@ class BoundarySearch:
             [sample.image_ms for sample in rhs_samples.values()],
         )
 
-        best: tuple[int, int] | None = None
+        best: Pair | None = None
+        evidence = None
         gap_samples = 0
         recovery_matches = 0
         max_gap_samples = max(
@@ -244,6 +251,7 @@ class BoundarySearch:
             )
             if matched_pair is not None and gap_samples <= MAX_BOUNDARY_GAP_MISSES:
                 best = lhs_sample.presentation_ms, rhs_sample.presentation_ms
+                evidence = matched_pair
                 gap_samples = 0
                 recovery_matches = 0
             elif matched_pair is not None and self._is_recovery_boundary_match(
@@ -260,6 +268,7 @@ class BoundarySearch:
                         rhs_sample.presentation_ms,
                     )
                     best = lhs_sample.presentation_ms, rhs_sample.presentation_ms
+                    evidence = matched_pair
                     gap_samples = 0
                     recovery_matches = 0
             else:
@@ -267,6 +276,34 @@ class BoundarySearch:
                 recovery_matches = 0
             if gap_samples >= max_gap_samples:
                 break
+        if best and evidence:
+            self.support[best] = evidence
+
+        # The coarse walk can stop half a second inside the shared shot.
+        # Inspect consecutive starts from its trusted side up to the first
+        # failed probe. Never bridge a miss in this final short sweep.
+        start = best[0] if best else anchor_lhs_time
+        if verify_context and abs(boundary_lhs_time - start) > lhs_frame_ms:
+            if direction > 0:
+                i = bisect_right(lhs_timestamps, start)
+                times = lhs_timestamps[i:i + 24]
+            else:
+                i = bisect_left(lhs_timestamps, start)
+                times = lhs_timestamps[max(0, i - 24):i][::-1]
+            times = [t for t in times if abs(t - start) <= step_ms and direction * (boundary_lhs_time - t) >= 0]
+            pairs = [(t, matching_analysis.snap_to_nearest_frame(rhs_timestamps, round(slope * t + intercept)))
+                     for t in times]
+            self.comparison.prefetch(self.lhs, times)
+            self.comparison.prefetch(self.rhs, [r for _, r in pairs])
+            for l, r in pairs:
+                if abs(r - slope * l - intercept) > rhs_frame_ms:
+                    break
+                if not self.comparison.boundary_content_matches(verify_context, l, r):
+                    break
+                if not self._is_recovery_boundary_match(verify_context, l, r):
+                    break
+                best = (l, r)
+                self.support[best] = best
         return best
 
     def _shared_content_at_prediction(

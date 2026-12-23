@@ -1795,6 +1795,7 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch.object(pm.frame_comparison, "boundary_content_matches", side_effect=matches):
             result = pm.boundary_search.extrapolate_and_verify_global_linear([(1440, 1440), (4000, 4000)])
         self.assertEqual(result[0], (480, 480))
+        self.assertEqual(pm.boundary_search.support[result[0]], (520, 480))
 
     def test_verified_extrapolation_recovers_after_temporary_degradation(self):
         """A bounded blurry region must not hide matching rich content before it."""
