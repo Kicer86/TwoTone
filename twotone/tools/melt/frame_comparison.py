@@ -18,7 +18,7 @@ from tqdm import tqdm
 from ..utils import files_utils, generic_utils, image_utils, video_utils
 from . import picture_geometry
 from .melt_common import FrameInfo, FramesInfo
-from .phash_cache import PhashCache
+from .phash_cache import PhashCache, WINDOW_SCALES
 
 
 # The adaptive pHash cutoff (median + 2*std of matched pairs) collapses to zero
@@ -27,8 +27,8 @@ from .phash_cache import PhashCache
 MIN_PHASH_CUTOFF = 16
 # Boundary-gap samples add prediction jitter to ordinary transfer noise.  The
 # floor keeps degraded and differently framed transfers of one picture
-# verifiable while divergent intros stay above it; matched pairs may still
-# raise it adaptively.
+# verifiable. Above this distance even unrelated crops often pass, so
+# require independent geometry instead of relaxing the hash check.
 MIN_BOUNDARY_GAP_PHASH_CUTOFF = 96
 # Frames above this entropy contain enough texture for dependable pHash/ORB.
 RICH_FRAME_ENTROPY = 3.5
@@ -112,6 +112,7 @@ class BoundaryVerifyContext:
     phash: PhashCache
     cutoff: float
     verified_overlaps: set[tuple[int, int]] = field(default_factory=set)
+    check_overlap: bool = False
 
 
 def extracted_path(info: FrameInfo) -> str:
@@ -334,12 +335,18 @@ class FrameComparison:
             ),
             minimum_cutoff,
         )
+        # A permissive calibration on unrelated full frames must not
+        # enable boundary-only evidence in the interior false-pair check.
+        check_overlap = False
+        if cutoff > MIN_BOUNDARY_GAP_PHASH_CUTOFF:
+            check_overlap = minimum_cutoff == MIN_BOUNDARY_GAP_PHASH_CUTOFF
+            cutoff = minimum_cutoff
         self.logger.debug(
             "Boundary verification cutoff: %.1f (calibrated on %d matched pair(s))",
             cutoff,
             len(usable_pairs),
         )
-        return BoundaryVerifyContext(lhs_side, rhs_side, phash, cutoff)
+        return BoundaryVerifyContext(lhs_side, rhs_side, phash, cutoff, check_overlap=check_overlap)
 
     def comparison_image(
         self,
@@ -420,15 +427,31 @@ class FrameComparison:
         # An independently verified overlap can explain a failed whole-frame
         # comparison on a moving crop. Require the strict scene hash cutoff
         # on shared pixels, never raise the calibrated boundary cutoff.
-        if self.verify_geometry:
+        if self.verify_geometry or context.check_overlap:
             lhs = cv.imread(lhs_path, cv.IMREAD_GRAYSCALE)
             rhs = cv.imread(rhs_path, cv.IMREAD_GRAYSCALE)
             if lhs is not None and rhs is not None:
                 evidence = picture_geometry.compare(
                     picture_geometry.describe(lhs, "sift"), picture_geometry.describe(rhs, "sift"),
                 )
-                if evidence is not None and evidence.distance <= MIN_PHASH_CUTOFF:
+                supported = evidence is not None and evidence.distance <= MIN_PHASH_CUTOFF
+                if evidence is None and context.check_overlap and self.verify_geometry:
+                    # A blurred fade may lack keypoints. Require independent
+                    # agreement across a large crop on the geometry-backed
+                    # long-shot path. Never use this for interior vetoes.
+                    supported = self._correlated_crop(lhs, rhs)
+                if supported:
                     context.verified_overlaps.add((lhs_timestamp, rhs_timestamp))
+                    return True
+        return False
+
+    @staticmethod
+    def _correlated_crop(lhs: np.ndarray, rhs: np.ndarray) -> bool:
+        for image, template in ((lhs, rhs), (rhs, lhs)):
+            for scale in WINDOW_SCALES:
+                size = (round(image.shape[1] * scale), round(image.shape[0] * scale))
+                crop = cv.resize(template, size, interpolation=cv.INTER_AREA)
+                if crop.std() and cv.matchTemplate(image, crop, cv.TM_CCOEFF_NORMED).max() >= 0.95:
                     return True
         return False
 

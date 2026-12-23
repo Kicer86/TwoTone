@@ -11,6 +11,7 @@ from parameterized import parameterized
 
 from common import add_to_test_dir
 
+from melt.benchmark_matching import edge_control, film_baseline
 from melt.helpers import MeltTestBase
 from twotone.tools.melt import mapping_validation, matching_analysis
 from twotone.tools.melt.pair_matcher import MappingRelation, PairMatcher
@@ -218,6 +219,19 @@ class DiscontinuityContentTest(unittest.TestCase):
 
 
 class BoundaryPredictionTest(unittest.TestCase):
+    def test_equal_aspect_crop_rejects_unrelated_edges(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                result = edge_control(reverse)
+                self.assertEqual(result["accepted_unrelated"], 0)
+                self.assertEqual(result["observed_ms"], result["expected_ms"])
+
+    def test_moving_crop_covers_both_ends(self):
+        for result in film_baseline():
+            with self.subTest(lhs=result["lhs"]):
+                self.assertEqual(result["relation"], "GLOBAL_LINEAR")
+                self.assertEqual(result["edges"], [(0, 0), (62240, 62240)])
+
     @parameterized.expand([
         (edge, reverse) for edge in ("tail", "head") for reverse in (False, True)
     ])
