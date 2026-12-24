@@ -854,7 +854,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         base_video = "/tmp/base.mkv"
         source_audio = "/tmp/source.mkv"
 
-        with patch("twotone.tools.melt.melt_performer.video_track_duration_ms", return_value=6000), \
+        with patch("twotone.tools.melt.melt_performer.planned_video_duration_ms", return_value=6000), \
              patch.object(performer, "_base_output_end_ms", return_value=6000), \
              patch.object(performer, "_base_audio_end_ms", return_value=6000), \
              patch.object(performer.timeline, "source_stream_start_offset_ms", return_value=0), \
@@ -883,7 +883,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         performer = self._make_performer()
         base_video = "/tmp/base.mkv"
 
-        with patch("twotone.tools.melt.melt_performer.video_track_duration_ms", return_value=6000), \
+        with patch("twotone.tools.melt.melt_performer.planned_video_duration_ms", return_value=6000), \
              patch.object(performer, "_base_output_end_ms", return_value=6000), \
              patch.object(performer, "_base_audio_end_ms", return_value=5900), \
              patch.object(performer.timeline, "audio_content_start_ms", return_value=0), \
@@ -912,7 +912,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         base_video = "/tmp/base.mkv"
         attachment_source = "/tmp/cover.mkv"
 
-        with patch("twotone.tools.melt.melt_performer.video_track_duration_ms", return_value=6000), \
+        with patch("twotone.tools.melt.melt_performer.planned_video_duration_ms", return_value=6000), \
              patch.object(performer, "_base_output_end_ms", return_value=6000), \
              patch.object(performer, "_base_audio_end_ms", return_value=None), \
              patch.object(performer.timeline, "source_stream_start_offset_ms", return_value=0), \
@@ -960,7 +960,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             return AudioStreamRef(normalized_path, 0, 0, stream.language)
 
         with self.assertLogs(performer.logger, level=logging.INFO) as logs, \
-             patch("twotone.tools.melt.melt_performer.video_track_duration_ms", return_value=6000), \
+             patch("twotone.tools.melt.melt_performer.planned_video_duration_ms", return_value=6000), \
              patch.object(performer, "_base_output_end_ms", return_value=6000), \
              patch.object(performer, "_base_audio_end_ms", return_value=None), \
              patch.object(performer.timeline, "source_stream_end_offset_ms", return_value=5900), \

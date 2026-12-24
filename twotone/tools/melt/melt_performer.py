@@ -25,7 +25,6 @@ from .melt_common import (
     SubtitleStreamRef,
     VideoStreamRef,
     planned_video_duration_ms,
-    video_track_duration_ms,
 )
 from .melt_plan import MeltTitlePlan
 from .source_aligner import AlignmentGroup, SourceAligner
@@ -549,10 +548,9 @@ class MeltPerformer:
                 (stream for stream in audio_streams if stream.path == base_video.path),
                 None,
             ),
-            base_duration_ms=video_track_duration_ms(
+            base_duration_ms=planned_video_duration_ms(
                 base_video.path,
                 files_details,
-                logger=self.logger,
                 mkvmerge_track_id=base_video.mkvmerge_track_id,
             ),
             base_audio_end_ms=self._base_audio_end_ms(

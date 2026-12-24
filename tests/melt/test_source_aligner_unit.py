@@ -2,6 +2,7 @@ import logging
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from parameterized import parameterized
@@ -16,7 +17,9 @@ from twotone.tools.melt.audio_patcher import (
     VideoToAudioTimeline,
 )
 from twotone.tools.melt.melt_common import AudioStreamRef, FrameSpan, VideoStreamRef
+from twotone.tools.melt.ordered_matching import Discovery
 from twotone.tools.melt.pair_matcher import MappingRelation, PairMatcher, SegmentsMappingResult
+from twotone.tools.melt.regional_matching import Clock, Edge, Gap, Region, RegionalMapping
 from twotone.tools.melt.source_aligner import AlignmentGroup, SourceAligner
 from twotone.tools.melt.track_timeline import AudioCoverage, TrackTimeline
 from twotone.tools.tool import ToolRuntimeContext
@@ -183,6 +186,93 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
             aligner._align_source(group, source_path, consumer="audio")
 
         self.assertEqual(log_coverage.call_args.args[2:4], (6000, 5960))
+
+    def test_intermission_reports_only_shared_intervals_and_dumps_the_same_evidence_on_refusal(self):
+        aligner = self._make_source_aligner()
+        group = AlignmentGroup(file_ids={"left": 1, "right": 2}, base_video=VideoStreamRef("left", 0, 0, None),
+                               base_duration_ms=6000, files_details=_video_details("right", 606000))
+        pairs = [(0, 0), (2960, 2960), (3000, 603000), (5960, 605960)]
+        regions = tuple(
+            Region(Edge(a, a, "observed", a), Edge((b[0] + 40, b[1] + 40), b, "observed", b), (a, b), offset)
+            for a, b, offset in ((pairs[0], pairs[1], 0), (pairs[2], pairs[3], 600000))
+        )
+        evidence = RegionalMapping(regions, (Gap("rhs_only", (3000, 3000), (3000, 603000)),),
+                                   Clock(1, (0, 600000), 0, None), (), None, local_edits=True)
+        with tempfile.TemporaryDirectory() as root:
+            def frames(index):
+                result = {}
+                for pair in pairs:
+                    t = pair[index]
+                    path = os.path.join(root, f"{index}_{t}.png")
+                    with open(path, "wb") as file:
+                        file.write(b"image")
+                    result[t] = {"frame_id": t // 40, "path": path}
+                return result
+            matching = _global_linear_matching(pairs)._replace(
+                regional=evidence, relation=MappingRelation.UNRESOLVED,
+                lhs_all_frames=frames(0), rhs_all_frames=frames(1),
+            )
+            with patch.object(aligner.workspace, "keep", True), \
+                 patch.object(aligner, "_pair_match", return_value=matching), \
+                 self.assertLogs(aligner.logger, "INFO") as logs, \
+                 self.assertRaisesRegex(RuntimeError, "internal edit"):
+                aligner._align_source(group, "right", consumer="audio")
+            output = "\n".join(logs.output)
+            self.assertEqual(output.count("Overlap diagram"), 1)
+            self.assertNotIn("101.000x", output)
+            self.assertNotIn("100% visually identical", output)
+            self.assertNotIn("right", group.aligned_sources)
+            details, = Path(aligner.workspace.root).rglob("details.txt")
+            for text in ("6000 ms shared of 606000 ms", "source only", "[3000, 603000)",
+                         "frames 74 -> 15075", "residual", "600000 ms"):
+                self.assertIn(text, output)
+                self.assertIn(text, details.read_text())
+            self.assertTrue(any("15075" in f.name for f in details.parent.rglob("*.png")))
+
+    def test_missing_durations_are_reported_before_deciding_whether_tracks_can_run(self):
+        aligner = self._make_source_aligner()
+        details = _video_details("right")
+        # A second video track with a known length cannot stand in for the
+        # primary video that the matcher actually saw.
+        details["right"]["tracks"]["video"].append({"tid": 2, "ffprobe_stream_index": 2, "length": 9000})
+        group = AlignmentGroup(file_ids={"left": 1, "right": 2}, base_video=VideoStreamRef("left", 0, 0, None),
+                               files_details=details)
+        match = _global_linear_matching([(0, 0), (5960, 5960)])
+        with patch.object(aligner, "_pair_match", return_value=match), \
+             patch.object(video_utils, "get_video_duration", side_effect=AssertionError("unexpected probe")), \
+             self.assertLogs(aligner.logger, "INFO") as logs:
+            with self.assertRaisesRegex(RuntimeError, "base video duration"):
+                aligner._align_source(group, "right", consumer="audio")
+            self.assertNotIn("right", group.aligned_sources)
+            group.base_duration_ms = 6000
+            aligner._align_source(group, "right", consumer="audio")
+        self.assertEqual("\n".join(logs.output).count("duration unknown"), 2)
+        self.assertIs(group.aligned_sources["right"], match)
+
+    def test_unknown_final_image_extent_and_competing_sequence_are_explicit(self):
+        pairs = [(120, 0), (4120, 4000)]
+        region = Region(
+            Edge(pairs[0], pairs[0], "observed", pairs[0]),
+            Edge((None, 4040), pairs[1], "unresolved", pairs[1]),
+            tuple(pairs), -120,
+        )
+        evidence = RegionalMapping((region,), (), Clock(1, (-120,), 0, None), (), None)
+        match = _global_linear_matching(pairs)._replace(regional=evidence)
+        logger = logging.getLogger("test.coverage")
+        with self.assertLogs(logger) as logs:
+            debug_routines.log_coverage(logger, match, None, 4040, 1, 2)
+        self.assertIn("at least 4000 ms shared (duration unknown)", logs.output[0])
+        self.assertIn("4040 ms shared of 4040 ms", logs.output[0])
+
+        match = match._replace(
+            discovery=Discovery((tuple(pairs),), ((120, 6000), (4120, 10000))),
+            regional=RegionalMapping((region,), (), evidence.clock, (), "competing ordered correspondences"),
+        )
+        with self.assertLogs(logger) as logs:
+            debug_routines.log_coverage(logger, match, 4160, 10040, 1, 2)
+        self.assertIn("competing ordered correspondences", logs.output[0])
+        self.assertIn("(120, 6000)", logs.output[0])
+        self.assertNotIn("4040 ms shared", logs.output[0])
 
     def test_mapping_to_video_measures_rebased_frame_times(self):
         aligner = self._make_source_aligner()

@@ -36,7 +36,7 @@ from .melt_common import (
     VideoStreamRef,
     content_video_tracks,
     file_tracks,
-    video_track_duration_ms,
+    planned_video_duration_ms,
 )
 from .pair_matcher import PairMatcher, SegmentsMappingResult
 from .subtitle_alignment import SubtitleAlignment
@@ -218,7 +218,6 @@ class SourceAligner:
         consumer: str,
     ) -> None:
         """Match *source_path*, report its coverage and keep it if it is safe."""
-        assert group.base_duration_ms is not None
         base_path = group.base_video.path
         file_ids = group.file_ids
         # A refusal writes the matcher's diagnostics into its working
@@ -236,33 +235,40 @@ class SourceAligner:
                         logger=self.logger,
                     ) from error
 
-            if matching.mapping:
-                source_duration_ms = video_track_duration_ms(
-                    source_path,
-                    group.files_details,
-                    logger=self.logger,
-                )
-                assert source_duration_ms is not None
-                debug_routines.log_coverage(
-                    self.logger,
-                    matching.mapping,
-                    group.base_duration_ms,
-                    source_duration_ms,
-                    matching.lhs_fps,
-                    matching.rhs_fps,
-                    file_ids[base_path],
-                    file_ids[source_path],
-                )
-
-            mapping_validation.validate_mapping(
+            report = debug_routines.log_coverage(
+                self.logger,
                 matching,
-                consumer=consumer,
-                lhs_id=file_ids[base_path],
-                rhs_id=file_ids[source_path],
-                max_temporary_frame_offset=self.max_temporary_frame_offset,
-                logger=self.logger,
-                context_label=group.context_label,
+                group.base_duration_ms,
+                planned_video_duration_ms(source_path, group.files_details),
+                file_ids[base_path],
+                file_ids[source_path],
             )
+            try:
+                mapping_validation.validate_mapping(
+                    matching,
+                    consumer=consumer,
+                    lhs_id=file_ids[base_path],
+                    rhs_id=file_ids[source_path],
+                    max_temporary_frame_offset=self.max_temporary_frame_offset,
+                    logger=self.logger,
+                    context_label=group.context_label,
+                )
+                if consumer == "audio" and group.base_duration_ms is None:
+                    raise mapping_validation.matching_failure_error(
+                        "Cannot align audio: base video duration is unknown.",
+                        lhs_id=file_ids[base_path],
+                        rhs_id=file_ids[source_path],
+                        context_label=group.context_label,
+                        logger=self.logger,
+                    )
+            except RuntimeError:
+                if self.workspace.keep and report is not None:
+                    debug = debug_routines.DebugRoutines(mwd, matching.lhs_all_frames, matching.rhs_all_frames)
+                    try:
+                        self.logger.info("Regional evidence: %s", debug.dump_regional(report))
+                    except OSError as error:
+                        self.logger.warning("Could not save regional evidence: %s", error)
+                raise
         group.aligned_sources[source_path] = matching
 
     def _pair_match(
