@@ -25,11 +25,10 @@ from .melt_common import (
     SubtitleStreamRef,
     VideoStreamRef,
     planned_video_duration_ms,
-    video_track_duration_ms,
 )
 from .melt_plan import MeltTitlePlan
 from .source_aligner import AlignmentGroup, SourceAligner
-from .track_timeline import TrackTimeline, mkvmerge_preserves_start
+from .track_timeline import PreparationPlan, TrackTimeline, mkvmerge_preserves_start
 
 
 # Position of each track type in the output file's track order.
@@ -168,6 +167,14 @@ class MeltPerformer:
                 self.audio_patcher.reset_cache()
                 files_details = group.files_details
 
+                preparation = group.preparation
+                if preparation and preparation.pending_aac_priming:
+                    self.timeline.set_input_file_ids(file_ids)
+                    preparation = self.timeline.plan_preparation(
+                        video_streams, audio_streams, subtitle_streams, set(group.alignment_paths), group.chapter_source,
+                        resolve_priming=True,
+                    )
+
                 with self.workspace.staging_for(output) as staged_output:
                     # Convert streams to unified list (and patch audios if needed)
                     prepared_streams = self._prepare_stream_entries(
@@ -178,6 +185,7 @@ class MeltPerformer:
                         file_ids,
                         files_details,
                         alignment_paths=group.alignment_paths,
+                        preparation=preparation,
                         context_label=f"{group_label.lower()} #{group_number}",
                     )
 
@@ -201,15 +209,26 @@ class MeltPerformer:
                         default_audio_lang,
                     )
 
+                    chapters_file = None
+                    embedded_chapters = None
+                    chapter_shift = 0
+                    if group.chapter_source:
+                        if preparation:
+                            chapter_shift = preparation.clocks[group.chapter_source].to_output(0)
+                        if mkvmerge_preserves_start(group.chapter_source):
+                            chapters_file = self._extract_chapters(group.chapter_source)
+                        else:
+                            embedded_chapters = group.chapter_source
+
                     generation_args = self.build_mkvmerge_args(
                         staged_output.path,
                         streams_list_sorted,
                         attachment_refs,
                         preferred_audio,
                         prepared_streams.input_files,
-                        self._extract_chapters(group.chapter_source)
-                        if group.chapter_source
-                        else None,
+                        chapters_file,
+                        chapter_shift_ms=chapter_shift,
+                        embedded_chapters=embedded_chapters,
                     )
 
                     self.logger.info("Generating file: %s", self._display_path(output))
@@ -233,6 +252,8 @@ class MeltPerformer:
                             stream.stream_type for stream in streams_list_sorted
                         ),
                         expected_duration_ms=expected_duration_ms,
+                        expected_start_ms=preparation.clocks[video_streams[0].path].output_start_ms
+                        if video_streams and preparation else None,
                         logger=self.logger,
                     )
                     staged_output.commit()
@@ -260,11 +281,17 @@ class MeltPerformer:
         preferred_audio: _StreamEntry | None,
         required_input_files: Iterable[str],
         chapters_file: str | None = None,
+        chapter_shift_ms: int = 0,
+        embedded_chapters: str | None = None,
     ) -> list[str]:
         generation_args: list[str] = ["-o", output_path]
         if chapters_file:
+            if chapter_shift_ms:
+                generation_args.extend(["--chapter-sync", str(chapter_shift_ms)])
             generation_args.extend(["--chapters", chapters_file])
         files_opts = {path: _MkvmergeFileOptions() for path in required_input_files}
+        if embedded_chapters:
+            files_opts.setdefault(embedded_chapters, _MkvmergeFileOptions())
         file_indices = {path: index for index, path in enumerate(files_opts)}
 
         # Collect per-file options and track order
@@ -317,7 +344,11 @@ class MeltPerformer:
             for tid, offset_ms in fo.sync_offsets.items():
                 generation_args.extend(["--sync", f"{tid}:{offset_ms}"])
 
-            generation_args.append("--no-chapters")
+            if file_path == embedded_chapters:
+                if chapter_shift_ms:
+                    generation_args.extend(["--chapter-sync", str(chapter_shift_ms)])
+            else:
+                generation_args.append("--no-chapters")
             generation_args.append(file_path)
 
         if track_order:
@@ -441,66 +472,32 @@ class MeltPerformer:
         audio_streams: Sequence[AudioStreamRef],
         group: AlignmentGroup,
         base_output_end_ms: int | None,
+        preparation: PreparationPlan | None = None,
     ) -> list[_StreamEntry]:
         base_video = group.base_video
         entries: list[_StreamEntry] = []
+        decisions = {step.original: step for step in preparation.streams} if preparation else {}
         for audio_stream in audio_streams:
             path = audio_stream.path
-            output_stream = audio_stream
-            preserves_base_container_timing = (
-                path == base_video.path
-                and mkvmerge_preserves_start(path)
-            )
-            if preserves_base_container_timing:
-                desired_start_ms = self.timeline.source_stream_start_offset_ms(
-                    path,
-                    "audio",
-                    audio_stream.ffprobe_stream_index,
-                )
-            else:
-                desired_start_ms = self.timeline.audio_content_start_ms(
-                    self.timeline.audio_stream_info(audio_stream)
-                )
-
             if path in group.alignment_paths:
                 patched = self.aligner.patch_audio(group, audio_stream)
                 output_stream = patched.stream
                 desired_start_ms = patched.timeline_start_ms
             else:
-                normalization_reason = (
-                    self.timeline.audio_mkvmerge_normalization_reason(audio_stream)
-                    if not preserves_base_container_timing
-                    else None
+                output_stream = audio_stream
+                decision = decisions.get(audio_stream) if preparation else self.timeline.audio_preparation(
+                    audio_stream, base_video.path, base_output_end_ms,
                 )
-                trim_end_ms: int | None = None
-                if path != base_video.path and base_output_end_ms is not None:
-                    audio_end_ms = self.timeline.source_stream_end_offset_ms(
-                        path,
-                        "audio",
-                        audio_stream.ffprobe_stream_index,
-                    )
-                    if audio_end_ms is not None and audio_end_ms > base_output_end_ms:
-                        trim_end_ms = base_output_end_ms
-
-                if normalization_reason is not None or trim_end_ms is not None:
-                    reasons = []
-                    if normalization_reason is not None:
-                        reasons.append(normalization_reason)
-                    if trim_end_ms is not None:
-                        reasons.append(
-                            "trimming to the output timeline at "
-                            f"{generic_utils.ms_to_time(trim_end_ms)}"
-                        )
+                desired_start_ms = self.timeline.audio_content_start_ms(
+                    self.timeline.audio_stream_info(audio_stream), path,
+                )
+                if decision and decision.operation == "normalize":
                     self.logger.info(
                         "Preparing audio track #%d from file #%d for muxing: %s.",
-                        audio_stream.mkvmerge_track_id,
-                        group.file_ids[path],
-                        " and ".join(reasons),
+                        audio_stream.mkvmerge_track_id, group.file_ids[path], decision.reason,
                     )
                     output_stream = self.audio_patcher.prepare_normalized_unscaled_audio(
-                        audio_stream,
-                        desired_end_ms=trim_end_ms,
-                        desired_start_ms=desired_start_ms,
+                        audio_stream, desired_end_ms=decision.trim_end_ms,
                     )
 
             entries.append(self._stream_entry("audio", output_stream, desired_start_ms))
@@ -551,10 +548,9 @@ class MeltPerformer:
                 (stream for stream in audio_streams if stream.path == base_video.path),
                 None,
             ),
-            base_duration_ms=video_track_duration_ms(
+            base_duration_ms=planned_video_duration_ms(
                 base_video.path,
                 files_details,
-                logger=self.logger,
                 mkvmerge_track_id=base_video.mkvmerge_track_id,
             ),
             base_audio_end_ms=self._base_audio_end_ms(
@@ -576,6 +572,7 @@ class MeltPerformer:
         files_details: Mapping[str, Any] | None = None,
         alignment_paths: Iterable[str] = (),
         context_label: str | None = None,
+        preparation: PreparationPlan | None = None,
     ) -> _PreparedStreams:
         self.timeline.set_input_file_ids(file_ids)
         group = self._group_context(
@@ -592,9 +589,19 @@ class MeltPerformer:
             audio_streams,
             group,
             self._base_output_end_ms(group, video_streams),
+            preparation,
         ))
         entries.extend(self._prepare_subtitle_entries(subtitle_streams, group))
 
+        if preparation:
+            for index, (entry, step) in enumerate(zip(entries, preparation.streams, strict=True)):
+                if entry.path in preparation.native_sync_ms:
+                    offset = preparation.native_sync_ms[entry.path]
+                else:
+                    # Aligned derivatives already use the base stream clock.
+                    path = group.base_video.path if step.operation == "align" else step.original.path
+                    offset = preparation.clocks[path].to_output(entry.sync_offset_ms or 0)
+                entries[index] = entry._replace(sync_offset_ms=offset or None)
         input_files = (
             {entry.path for entry in entries}
             | {attachment.path for attachment in attachments}

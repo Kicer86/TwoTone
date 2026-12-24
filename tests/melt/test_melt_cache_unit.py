@@ -3,8 +3,11 @@ import logging
 import os
 import tempfile
 import unittest
+from fractions import Fraction
 from unittest.mock import mock_open, patch
 
+from twotone.tools.utils.media_analysis import SceneCandidate
+from twotone.tools.utils.video_utils import FrameObservation
 from twotone.tools.melt.melt_cache import _CACHE_FORMAT_VERSION, MeltCache
 
 
@@ -16,12 +19,14 @@ class MeltCacheUnitTest(unittest.TestCase):
                 file.write(b"video")
             cache = MeltCache(cache_dir, logging.getLogger("test.MeltCache"))
 
-            cache.save_scene_candidates(video_path, [(80, 0.2), (120, 0.4)])
-
-            self.assertEqual(
-                cache.load_scene_candidates(video_path),
-                [(80, 0.2), (120, 0.4)],
+            candidates = (
+                SceneCandidate(80, 0.2, FrameObservation(2, 2, Fraction(1, 25))),
+                SceneCandidate(120, 0.4, FrameObservation(3, 3, Fraction(1, 25))),
             )
+            cache.save_scene_candidates(video_path, candidates)
+            restored = cache.load_scene_candidates(video_path)
+            self.assertEqual(restored, candidates)
+            self.assertEqual([c.observation for c in restored], [c.observation for c in candidates])
 
     def test_cache_key_does_not_reuse_legacy_timestamp_data(self):
         with tempfile.TemporaryDirectory() as cache_dir:

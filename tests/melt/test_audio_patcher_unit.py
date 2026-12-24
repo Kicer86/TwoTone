@@ -19,7 +19,7 @@ from twotone.tools.melt.audio_patcher import (
     segment_range,
 )
 from twotone.tools.melt.melt_common import AudioStreamRef
-from twotone.tools.melt.track_timeline import TrackTimeline
+from twotone.tools.melt.track_timeline import AudioCoverage, TrackTimeline
 from twotone.tools.utils import process_utils, video_utils
 
 
@@ -64,8 +64,6 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             source_timeline=VideoToAudioTimeline(0, 0),
             base_timeline=(VideoToAudioTimeline(0, 0) if base_audio is not None else None),
             fill_gaps_from_base=fill_gaps_from_base,
-            lhs_frames={},
-            rhs_frames={},
             output_mapping_to_video_ms=0,
             strategy=AudioStrategy.GLOBAL_TIME_SCALE,
         )
@@ -120,6 +118,8 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             with patch.object(process_utils, 'start_process', side_effect=fake_start_process), \
                  patch.object(process_utils, 'raise_on_error', side_effect=fake_raise_on_error), \
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
+                 patch.object(patcher.timeline, "audio_coverage", return_value=AudioCoverage(source_sample_rate, 0, 480000000, None)), \
+                 patch.object(patcher.timeline, "_publish_flac"), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 self._execute_global_time_scale(
                     patcher,
@@ -170,11 +170,11 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
 
         head_calls = [s for s in ffmpeg_args_strs if "head" in s and "atrim=" in s]
         self.assertGreaterEqual(len(head_calls), 1, "Head segment should be extracted")
-        self.assertIn("end=2.000000", head_calls[0])
+        self.assertIn("start_sample=0:end_sample=96000", head_calls[0])
 
         tail_calls = [s for s in ffmpeg_args_strs if "tail" in s and "atrim=" in s]
         self.assertGreaterEqual(len(tail_calls), 1, "Tail segment should be extracted")
-        self.assertIn("start=8.000000", tail_calls[0])
+        self.assertIn("start_sample=384000:end_sample=480000", tail_calls[0])
 
     def test_patch_audio_constant_offset_no_head_when_at_start(self):
         """When matching starts at 0, no head should be extracted."""
@@ -310,7 +310,7 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         self.assertNotIn("copy", trim_call)
         self.assertIn("-filter:a", trim_call)
         trim_filter = trim_call[trim_call.index("-filter:a") + 1]
-        self.assertIn("atrim=start=0.500000:end=6.500000", trim_filter)
+        self.assertIn("atrim=start_sample=24000:end_sample=312000", trim_filter)
         self.assertIn("asetpts=PTS-STARTPTS", trim_filter)
 
         concat_calls = [a for a in ffmpeg_calls if "concat" in str(a)]
@@ -431,7 +431,7 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         source_full_info = {
             "streams": [
                 {"codec_type": "video", "index": 0, "codec_name": "h264"},
-                {"codec_type": "audio", "index": 1, "codec_name": "aac", "start_time": "0.471000"},
+                {"codec_type": "audio", "index": 1, "codec_name": "aac", "channels": 2, "start_time": "0.471000"},
             ]
         }
 
@@ -443,7 +443,9 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         def fake_full_info(path, logger=None):
             return source_full_info
 
-        with patch.object(video_utils, "get_video_full_info", side_effect=fake_full_info), \
+        with patch.object(patcher.timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
+             patch.object(patcher.timeline, "_publish_flac"), \
+             patch.object(video_utils, "get_video_full_info", side_effect=fake_full_info), \
              patch.object(process_utils, "start_process", side_effect=fake_start_process), \
              patch.object(process_utils, "raise_on_error", lambda r: None):
             prepared = patcher.prepare_normalized_unscaled_audio(
@@ -500,8 +502,6 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             source_timeline=VideoToAudioTimeline(0, 478, 62792),
             base_timeline=None,
             fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
             strategy=AudioStrategy.UNSCALED,
         )
         decoded: list[dict[str, object]] = []
@@ -546,8 +546,6 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             source_timeline=VideoToAudioTimeline(500, 500),
             base_timeline=None,
             fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
             output_mapping_to_video_ms=500,
             strategy=AudioStrategy.UNSCALED,
         )
@@ -586,8 +584,6 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             source_timeline=VideoToAudioTimeline(500, 500),
             base_timeline=None,
             fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
             output_mapping_to_video_ms=478,
             strategy=AudioStrategy.UNSCALED,
         )
@@ -620,8 +616,6 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             source_timeline=VideoToAudioTimeline(0, 0),
             base_timeline=None,
             fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
             output_mapping_to_video_ms=510,
             strategy=AudioStrategy.GLOBAL_TIME_SCALE,
         )
@@ -901,8 +895,6 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             source_timeline=VideoToAudioTimeline(0, 0),
             base_timeline=None,
             fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
             strategy=AudioStrategy.GLOBAL_TIME_SCALE,
         )
         calls: list[tuple[str, list[str]]] = []
@@ -940,175 +932,6 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         self.assertEqual(result.timeline_start_ms, 0)
         self.assertEqual(result.duration_ms, target_duration_ms)
 
-    def test_subsegment_executor_scales_a_60_second_near_unity_source_part(self):
-        """A physical 60-second part uses atempo when its target differs by 30 ms."""
-        patcher = self._make_audio_patcher()
-        source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
-        request = AudioPatchRequest(
-            working_dir="/tmp/work",
-            output_path="/tmp/out.mka",
-            source_audio=source_audio,
-            base_audio=None,
-            mapping=((0, 0), (60000, 60030)),
-            target_interval=TimelineInterval(0, 60000),
-            output_interval=TimelineInterval(0, 60000),
-            source_timeline=VideoToAudioTimeline(0, 0, 60000),
-            base_timeline=None,
-            fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
-            strategy=AudioStrategy.SUBSEGMENT,
-            segment_count=1,
-        )
-        calls: list[tuple[str, list[str]]] = []
-
-        def fake_start_process(tool, args, **_kwargs):
-            calls.append((tool, list(args)))
-            return _FAKE_PROCESS_OK
-
-        def fake_duration(path, **_kwargs):
-            if "source_segment_0_scaled" in path or path.endswith("out.mka"):
-                return 59970
-            if "source_segment_0" in path:
-                return 60000
-            raise AssertionError(f"Unexpected duration probe for {path}")
-
-        with patch.object(patcher.timeline, "decode_audio_stream_to_flac"), \
-             patch.object(patcher, "_get_audio_params", return_value=(2, 48000, "s16")), \
-             patch.object(patcher, "_get_audio_channel_layout", return_value="stereo"), \
-             patch.object(patcher, "_concat_and_encode"), \
-             patch.object(process_utils, "start_process", side_effect=fake_start_process), \
-             patch.object(process_utils, "raise_on_error"), \
-             patch.object(video_utils, "get_video_duration", side_effect=fake_duration):
-            result = patcher.execute(request)
-
-        filters = [
-            args[args.index("-filter:a") + 1]
-            for tool, args in calls
-            if tool == "ffmpeg" and "-filter:a" in args
-        ]
-        self.assertEqual(filters, ["atempo=1.0005"])
-        self.assertEqual(result.timeline_start_ms, 0)
-        self.assertEqual(result.duration_ms, 59970)
-
-    def test_subsegment_executor_tolerates_a_nonzero_ratio_within_sample_budget(self):
-        """A no-op remains valid only when its physical duration fits the budget."""
-        patcher = self._make_audio_patcher()
-        source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
-        request = AudioPatchRequest(
-            working_dir="/tmp/work",
-            output_path="/tmp/out.mka",
-            source_audio=source_audio,
-            base_audio=None,
-            mapping=((0, 0), (60000, 60001)),
-            target_interval=TimelineInterval(0, 60000),
-            output_interval=TimelineInterval(0, 60000),
-            source_timeline=VideoToAudioTimeline(0, 0),
-            base_timeline=None,
-            fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
-            strategy=AudioStrategy.SUBSEGMENT,
-            segment_count=1,
-        )
-        calls: list[tuple[str, list[str]]] = []
-
-        def fake_start_process(tool, args, **_kwargs):
-            calls.append((tool, list(args)))
-            return _FAKE_PROCESS_OK
-
-        def fake_duration(path, **_kwargs):
-            if "source_segment_0" in path or path.endswith("out.mka"):
-                return 60001
-            raise AssertionError(f"Unexpected duration probe for {path}")
-
-        with patch.object(patcher.timeline, "decode_audio_stream_to_flac"), \
-             patch.object(patcher, "_get_audio_params", return_value=(2, 48000, "s16")), \
-             patch.object(patcher, "_get_audio_channel_layout", return_value="stereo"), \
-             patch.object(patcher, "_concat_and_encode"), \
-             patch.object(process_utils, "start_process", side_effect=fake_start_process), \
-             patch.object(process_utils, "raise_on_error"), \
-             patch.object(video_utils, "get_video_duration", side_effect=fake_duration):
-            result = patcher.execute(request)
-
-        filters = [
-            args[args.index("-filter:a") + 1]
-            for tool, args in calls
-            if tool == "ffmpeg" and "-filter:a" in args
-        ]
-        self.assertEqual(filters, [])
-        self.assertEqual(result.timeline_start_ms + result.duration_ms, 60001)
-
-    def test_subsegment_executor_scales_one_frame_local_duration_differences(self):
-        """Each near-unity segment is fitted before their final placement is checked."""
-        patcher = self._make_audio_patcher()
-        source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
-        target_segment_duration_ms = 60000
-        one_24fps_frame_ms = 42
-        request = AudioPatchRequest(
-            working_dir="/tmp/work",
-            output_path="/tmp/out.mka",
-            source_audio=source_audio,
-            base_audio=None,
-            mapping=(
-                (0, 0),
-                (target_segment_duration_ms, target_segment_duration_ms + one_24fps_frame_ms),
-                (2 * target_segment_duration_ms, 2 * target_segment_duration_ms),
-            ),
-            target_interval=TimelineInterval(0, 2 * target_segment_duration_ms),
-            output_interval=TimelineInterval(0, 2 * target_segment_duration_ms),
-            source_timeline=VideoToAudioTimeline(0, 0),
-            base_timeline=None,
-            fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
-            strategy=AudioStrategy.SUBSEGMENT,
-            segment_count=2,
-        )
-        source_durations = [
-            target_segment_duration_ms + one_24fps_frame_ms,
-            target_segment_duration_ms - one_24fps_frame_ms,
-        ]
-        calls: list[tuple[str, list[str]]] = []
-
-        def fake_start_process(tool, args, **_kwargs):
-            calls.append((tool, list(args)))
-            return _FAKE_PROCESS_OK
-
-        def fake_duration(path, **_kwargs):
-            if "source_segment_0_scaled" in path or "source_segment_1_scaled" in path:
-                return target_segment_duration_ms
-            if "source_segment_0" in path:
-                return source_durations[0]
-            if "source_segment_1" in path:
-                return source_durations[1]
-            if path.endswith("out.mka"):
-                return 2 * target_segment_duration_ms
-            raise AssertionError(f"Unexpected duration probe for {path}")
-
-        with patch.object(patcher.timeline, "decode_audio_stream_to_flac"), \
-             patch.object(patcher, "_get_audio_params", return_value=(2, 48000, "s16")), \
-             patch.object(patcher, "_get_audio_channel_layout", return_value="stereo"), \
-             patch.object(patcher, "_concat_and_encode"), \
-             patch.object(process_utils, "start_process", side_effect=fake_start_process), \
-             patch.object(process_utils, "raise_on_error"), \
-             patch.object(video_utils, "get_video_duration", side_effect=fake_duration):
-            result = patcher.execute(request)
-
-        expected_factors = [
-            source_durations[0] / target_segment_duration_ms,
-            source_durations[1] / target_segment_duration_ms,
-        ]
-        filters = [
-            args[args.index("-filter:a") + 1]
-            for tool, args in calls
-            if tool == "ffmpeg" and "-filter:a" in args
-        ]
-        self.assertEqual(filters, [f"atempo={factor:.12g}" for factor in expected_factors])
-        self.assertEqual(result.timeline_start_ms, 0)
-        self.assertEqual(result.duration_ms, 2 * target_segment_duration_ms)
-        self.assertEqual(result.timeline_start_ms + result.duration_ms, 2 * target_segment_duration_ms)
-
     def test_unscaled_executor_preserves_early_source_end_as_a_virtual_suffix(self):
         """A source tail outside the stream is remembered as output silence."""
         performer = self._make_performer()
@@ -1124,8 +947,6 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             source_timeline=VideoToAudioTimeline(0, 0, 59000),
             base_timeline=None,
             fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
             strategy=AudioStrategy.UNSCALED,
         )
         decoded: list[dict[str, object]] = []
@@ -1185,161 +1006,6 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         ))
         self.assertEqual(part.source_window.missing_suffix_ms, 9)
 
-    def test_subsegment_patcher_decodes_selected_later_audio_stream(self):
-        patcher = self._make_audio_patcher()
-        source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
-        decoded_streams = []
-        request = AudioPatchRequest(
-            working_dir="/tmp/work",
-            output_path="/tmp/out.mka",
-            source_audio=source_audio,
-            base_audio=None,
-            mapping=((0, 0), (60000, 60000)),
-            target_interval=TimelineInterval(0, 60000),
-            output_interval=TimelineInterval(0, 60000),
-            source_timeline=VideoToAudioTimeline(0, 0),
-            base_timeline=None,
-            fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
-            strategy=AudioStrategy.SUBSEGMENT,
-            segment_count=1,
-        )
-
-        def fake_decode(stream, *_args, **_kwargs):
-            decoded_streams.append(stream)
-
-        def fake_duration(path, **_kwargs):
-            return 60000 if "out.mka" in path or "source_segment" in path else 60000
-
-        with patch.object(patcher.timeline, "decode_audio_stream_to_flac", side_effect=fake_decode), \
-             patch.object(patcher, "_get_audio_params", return_value=(2, 48000, "s16")) as get_params, \
-             patch.object(patcher, "_get_audio_channel_layout", return_value="stereo") as get_layout, \
-             patch.object(patcher, "_concat_and_encode"), \
-             patch.object(video_utils, "get_video_duration", side_effect=fake_duration):
-            patcher.execute(request)
-
-        self.assertEqual(decoded_streams, [source_audio])
-        get_params.assert_called_once_with(source_audio)
-        get_layout.assert_called_once_with(source_audio)
-
-    def test_subsegment_patcher_transforms_video_time_before_decoding_audio(self):
-        """A delayed stream cuts physical source samples while retaining its virtual prefix."""
-        performer = self._make_performer()
-        source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
-        request = AudioPatchRequest(
-            working_dir="/tmp/work",
-            output_path="/tmp/out.mka",
-            source_audio=source_audio,
-            base_audio=None,
-            mapping=((2420, 40), (62420, 60040)),
-            target_interval=TimelineInterval(2420, 62420),
-            output_interval=TimelineInterval(0, 62420),
-            source_timeline=VideoToAudioTimeline(0, 488),
-            base_timeline=None,
-            fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
-            strategy=AudioStrategy.SUBSEGMENT,
-            segment_count=1,
-        )
-        decoded: list[tuple[AudioStreamRef, dict[str, object]]] = []
-
-        def fake_decode(stream, _output_path, **kwargs):
-            decoded.append((stream, kwargs))
-
-        def fake_duration(path, **_kwargs):
-            if "source_segment" in path or path.endswith("out.mka"):
-                return 59552
-            raise AssertionError(f"Unexpected duration probe for {path}")
-
-        with patch.object(performer.timeline, "decode_audio_stream_to_flac", side_effect=fake_decode), \
-             patch.object(performer.audio_patcher, "_get_audio_params", return_value=(2, 48000, "s16")), \
-             patch.object(performer.audio_patcher, "_get_audio_channel_layout", return_value="stereo"), \
-             patch.object(performer.audio_patcher, "_concat_and_encode"), \
-             patch.object(video_utils, "get_video_duration", side_effect=fake_duration):
-            result = performer.audio_patcher.execute(request)
-
-        self.assertEqual(decoded, [(
-            source_audio,
-            {
-                "trim_start_ms": 488,
-                "trim_end_ms": 60040,
-                "normalize_to": (2, 48000, "s16"),
-                "logger": performer.logger,
-            },
-        )])
-        self.assertEqual(result.timeline_start_ms, 2868)
-        self.assertEqual(result.duration_ms, 59552)
-        self.assertEqual(result.transformation, "subsegment-atempo (1 segments)")
-
-    def test_subsegment_patcher_uses_precise_atempo_and_validates_each_segment(self):
-        """Long, multi-segment patches retain tempo precision and validate every stage."""
-        patcher = self._make_audio_patcher()
-        source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
-        target_mid, target_end = 3479413, 6958827
-        source_mid, source_end = 3336900, 6673800
-        request = AudioPatchRequest(
-            working_dir="/tmp/work",
-            output_path="/tmp/out.mka",
-            source_audio=source_audio,
-            base_audio=None,
-            mapping=((0, 0), (target_mid, source_mid), (target_end, source_end)),
-            target_interval=TimelineInterval(0, target_end),
-            output_interval=TimelineInterval(0, target_end),
-            source_timeline=VideoToAudioTimeline(0, 0),
-            base_timeline=None,
-            fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
-            strategy=AudioStrategy.SUBSEGMENT,
-            segment_count=2,
-        )
-        calls: list[tuple[str, list[str]]] = []
-
-        def fake_start_process(tool, args, **_kwargs):
-            calls.append((tool, list(args)))
-            return _FAKE_PROCESS_OK
-
-        def fake_duration(path, **_kwargs):
-            if "source_segment_0_scaled" in path:
-                return target_mid
-            if "source_segment_1_scaled" in path:
-                return target_end - target_mid
-            if "source_segment_0" in path or "source_segment_1" in path:
-                return source_mid
-            if path.endswith("out.mka"):
-                return target_end
-            raise AssertionError(f"Unexpected duration probe for {path}")
-
-        with patch.object(patcher.timeline, "decode_audio_stream_to_flac"), \
-             patch.object(patcher, "_get_audio_params", return_value=(2, 48000, "s16")), \
-             patch.object(patcher, "_get_audio_channel_layout", return_value="stereo"), \
-             patch.object(patcher, "_concat_and_encode"), \
-             patch.object(process_utils, "start_process", side_effect=fake_start_process), \
-             patch.object(process_utils, "raise_on_error"), \
-             patch.object(video_utils, "get_video_duration", side_effect=fake_duration), \
-             patch.object(patcher, "_validate_audio_duration", wraps=patcher._validate_audio_duration) as validate:
-            patcher.execute(request)
-
-        expected_factors = [
-            source_mid / target_mid,
-            (source_end - source_mid) / (target_end - target_mid),
-        ]
-        atempo_filters = [
-            args[args.index("-filter:a") + 1]
-            for tool, args in calls
-            if tool == "ffmpeg" and "-filter:a" in args and "atempo=" in args[args.index("-filter:a") + 1]
-        ]
-        self.assertEqual(atempo_filters, [f"atempo={factor:.12g}" for factor in expected_factors])
-        self.assertNotIn(f"atempo={expected_factors[0]:.3f}", atempo_filters)
-        labels = [call.args[2] for call in validate.call_args_list]
-        self.assertIn("source_segment_0 audio", labels)
-        self.assertIn("source_segment_0_scaled audio", labels)
-        self.assertIn("source_segment_1 audio", labels)
-        self.assertIn("source_segment_1_scaled audio", labels)
-        self.assertIn("final patched audio", labels)
-
     @parameterized.expand([
         ("positive_audio_start", 2420, 6961247, 40, 6673840, 0, 488, 2887),
         ("video_rebased_to_audio_start", 500, 60500, 0, 60000, 500, 500, 500),
@@ -1369,11 +1035,9 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
             source_timeline=VideoToAudioTimeline(mapping_to_video, audio_content_start),
             base_timeline=None,
             fill_gaps_from_base=False,
-            lhs_frames={},
-            rhs_frames={},
-            strategy=AudioStrategy.SUBSEGMENT,
+            strategy=AudioStrategy.GLOBAL_TIME_SCALE,
         )
-        first_segment = patcher._build_audio_subsegments(request.mapping, 1)[0]
+        first_segment = patcher._build_strategy_audio_segments(request)[0]
         source_start_on_stream = source_start + mapping_to_video
         source_window = AudioSourceWindow(
             TimelineInterval(source_start_on_stream, source_end + mapping_to_video),
@@ -1382,6 +1046,90 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         first_part = _AudioPart("/tmp/source.flac", source_window.available.duration_ms, source_window)
 
         self.assertEqual(patcher._source_patch_start_ms(first_segment, first_part), expected_start)
+
+    def test_patcher_decodes_selected_later_audio_stream(self):
+        patcher = self._make_audio_patcher()
+        source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
+        decoded_streams = []
+        request = AudioPatchRequest(
+            working_dir="/tmp/work",
+            output_path="/tmp/out.mka",
+            source_audio=source_audio,
+            base_audio=None,
+            mapping=((0, 0), (60000, 60000)),
+            target_interval=TimelineInterval(0, 60000),
+            output_interval=TimelineInterval(0, 60000),
+            source_timeline=VideoToAudioTimeline(0, 0),
+            base_timeline=None,
+            fill_gaps_from_base=False,
+            strategy=AudioStrategy.GLOBAL_TIME_SCALE,
+        )
+
+        def fake_decode(stream, *_args, **_kwargs):
+            decoded_streams.append(stream)
+
+        def fake_duration(path, **_kwargs):
+            if "source_" in path or path.endswith("out.mka"):
+                return 60000
+            raise AssertionError(f"Unexpected duration probe for {path}")
+
+        with patch.object(patcher.timeline, "decode_audio_stream_to_flac", side_effect=fake_decode), \
+             patch.object(patcher, "_get_audio_params", return_value=(2, 48000, "s16")) as get_params, \
+             patch.object(patcher, "_get_audio_channel_layout", return_value="stereo") as get_layout, \
+             patch.object(patcher, "_concat_and_encode"), \
+             patch.object(video_utils, "get_video_duration", side_effect=fake_duration):
+            patcher.execute(request)
+
+        self.assertEqual(decoded_streams, [source_audio])
+        get_params.assert_called_once_with(source_audio)
+        get_layout.assert_called_once_with(source_audio)
+
+    def test_patcher_transforms_video_time_before_decoding_audio(self):
+        """A delayed stream cuts physical source samples while retaining its virtual prefix."""
+        performer = self._make_performer()
+        source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
+        request = AudioPatchRequest(
+            working_dir="/tmp/work",
+            output_path="/tmp/out.mka",
+            source_audio=source_audio,
+            base_audio=None,
+            mapping=((2420, 40), (62420, 60040)),
+            target_interval=TimelineInterval(2420, 62420),
+            output_interval=TimelineInterval(0, 62420),
+            source_timeline=VideoToAudioTimeline(0, 488),
+            base_timeline=None,
+            fill_gaps_from_base=False,
+            strategy=AudioStrategy.GLOBAL_TIME_SCALE,
+        )
+        decoded: list[tuple[AudioStreamRef, dict[str, object]]] = []
+
+        def fake_decode(stream, _output_path, **kwargs):
+            decoded.append((stream, kwargs))
+
+        def fake_duration(path, **_kwargs):
+            if "source_" in path or path.endswith("out.mka"):
+                return 59552
+            raise AssertionError(f"Unexpected duration probe for {path}")
+
+        with patch.object(performer.timeline, "decode_audio_stream_to_flac", side_effect=fake_decode), \
+             patch.object(performer.audio_patcher, "_get_audio_params", return_value=(2, 48000, "s16")), \
+             patch.object(performer.audio_patcher, "_get_audio_channel_layout", return_value="stereo"), \
+             patch.object(performer.audio_patcher, "_concat_and_encode"), \
+             patch.object(video_utils, "get_video_duration", side_effect=fake_duration):
+            result = performer.audio_patcher.execute(request)
+
+        self.assertEqual(decoded, [(
+            source_audio,
+            {
+                "trim_start_ms": 488,
+                "trim_end_ms": 60040,
+                "normalize_to": (2, 48000, "s16"),
+                "logger": performer.logger,
+            },
+        )])
+        self.assertEqual(result.timeline_start_ms, 2868)
+        self.assertEqual(result.duration_ms, 59552)
+        self.assertEqual(result.transformation, "global-time-scale")
 
     def test_audio_timeline_value_objects_preserve_explicit_origins(self):
         interval = TimelineInterval(500, 1000)
@@ -1408,30 +1156,6 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         patcher = self._make_audio_patcher()
         patcher._validate_audio_duration(10003, 10000, "flac", sample_rate=48000)
         patcher._validate_audio_duration(10025, 10000, "aac", sample_rate=48000, encoded=True)
-
-    def test_validate_audio_duration_allows_one_atempo_tail_block(self):
-        """atempo may hold one bounded processing block when the input ends."""
-        patcher = self._make_audio_patcher()
-        with self.assertRaises(RuntimeError):
-            patcher._validate_audio_duration(10024, 10000, "atempo", sample_rate=44100)
-
-        patcher._validate_audio_duration(
-            10024,
-            10000,
-            "atempo",
-            sample_rate=44100,
-            filter_tail_samples=patcher._ATEMPO_TAIL_SAMPLES,
-        )
-
-        with self.assertRaises(RuntimeError):
-            patcher._validate_audio_duration(
-                10028,
-                10000,
-                "atempo",
-                sample_rate=44100,
-                filter_tail_samples=patcher._ATEMPO_TAIL_SAMPLES,
-            )
-
 
 if __name__ == "__main__":
     unittest.main()

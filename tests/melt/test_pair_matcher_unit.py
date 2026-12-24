@@ -6,9 +6,10 @@ from collections.abc import Callable
 from typing import cast
 from unittest.mock import Mock, patch
 
+import cv2 as cv
 import numpy as np
 
-from twotone.tools.melt import debug_routines, frame_comparison, mapping_validation, matching_analysis
+from twotone.tools.melt import debug_routines, frame_comparison, mapping_validation, matching_analysis, video_timeline
 from twotone.tools.melt.boundary_search import BoundarySearch
 from twotone.tools.melt.melt_common import FrameSpan
 from twotone.tools.melt.frame_comparison import (
@@ -45,10 +46,7 @@ class PairMatcherUnitTest(unittest.TestCase):
     """Unit tests for PairMatcher internal methods.
 
     These tests mock the shared metadata probe to avoid needing real video files,
-    but use the real PairMatcher constructor. They target:
-    - _extrapolate_through_low_entropy: 5% noise tolerance
-    - snap_to_edges: snap threshold
-    - find_boundary (via _look_for_boundaries): look_ahead robustness
+    but use the real PairMatcher constructor.
     """
 
     def _make_pair_matcher(self, lhs_fps: float = 25.0, rhs_fps: float = 25.0) -> PairMatcher:
@@ -73,6 +71,110 @@ class PairMatcherUnitTest(unittest.TestCase):
             media_analysis_session=media_analysis_session,
         )
         return pm
+
+    def _scene_samples(self, pm, left, right):
+        """Generate textured scene images with known identity, independent of PTS."""
+        rng = np.random.default_rng(42)
+        images = [rng.integers(0, 256, (180, 320), np.uint8) for _ in range(8)]
+        images.append(cv.GaussianBlur(images[1], (3, 3), 0.6))
+        for side, scenes in ((pm.lhs, left), (pm.rhs, right)):
+            for index, (ts, identity) in enumerate(scenes):
+                path = os.path.join(side.normalized_dir, f"{ts}.png")
+                self.assertTrue(cv.imwrite(path, images[identity]))
+                frame = {"frame_id": index, "path": path}
+                side.all_frames[ts] = frame
+                side.normalized_frames[ts] = frame
+        return pm._match_key_frames(pm.lhs.normalized_frames, pm.rhs.normalized_frames)
+
+    def test_intermission_survives_global_outlier_filter_but_is_not_certified(self):
+        pm = self._make_pair_matcher()
+        left = [(3000 * i, i) for i in range(7)]
+        right = [(t if i < 4 else t + 600000, i) for t, i in left]
+        expected = [(a, b) for (a, _), (b, _) in zip(left, right)]
+        self.assertNotEqual(pm._reject_outliers(expected), expected)
+        pairs = self._scene_samples(pm, left, right)
+        self.assertEqual(pairs, expected)
+        self.assertEqual(pm.discovery.runs, (tuple(expected[:4]), tuple(expected[4:])))
+        self.assertIn("multiple ordered runs", pm._certify_global_linear(pairs, [], [])[1])
+
+    def test_ordered_sequence_beats_a_perfect_but_misplaced_copy(self):
+        pm = self._make_pair_matcher()
+        left = [(3000 * i, i) for i in range(6)]
+        right = [(t, 8 if i == 1 else i) for t, i in left] + [(26000, 1)]
+        pairs = self._scene_samples(pm, left, right)
+        self.assertIn((3000, 3000), pairs)
+        self.assertNotIn((3000, 26000), pairs)
+
+    def test_repeated_sequence_cannot_be_certified_as_one_offset(self):
+        pm = self._make_pair_matcher()
+        left = [(3000 * i, i) for i in range(5)]
+        right = left + [(t + 30000, i) for t, i in left]
+        pairs = self._scene_samples(pm, left, right)
+        self.assertEqual(len(pm.discovery.alternative), 5)
+        self.assertIn("ambiguous", pm._certify_global_linear(pairs, [], [])[1])
+
+    def test_held_picture_cannot_supply_independent_anchors(self):
+        pm = self._make_pair_matcher()
+        scenes = [(3000 * i, 0) for i in range(7)]
+        pairs = self._scene_samples(pm, scenes, scenes)
+        self.assertEqual(len(pairs), 1)
+        self.assertIn("only 1 matched pair", pm._certify_global_linear(pairs, [], [])[1])
+
+    def test_sampled_anchor_requires_visual_support_for_a_one_frame_correction(self):
+        pm = self._make_pm_with_frames(list(range(0, 4040, 40)), list(range(0, 4040, 40)))
+        pairs = [(t, t) for t in range(0, 4001, 800)]
+        pairs[2] = (1600, 1640)
+        checked = {pair: 2 for pair in pairs}
+        checked.update({(1640, 1640): 4, (1600, 1600): None})
+        with patch.object(pm, "_normalize_extracted", return_value=({}, {})):
+            self.assertEqual(pm._refine_sampled_pairs(pairs, checked), pairs)
+            checked[1600, 1600] = 2
+            refined = pm._refine_sampled_pairs(pairs, checked)
+        self.assertEqual(refined, [(t, t) for t in range(0, 4001, 800)])
+
+    def test_sampled_anchor_outside_one_frame_requires_strong_overlap(self):
+        timestamps = list(range(0, 4040, 40))
+        shifted = [t + 20 if 1600 <= t <= 1680 else t for t in timestamps]
+        pm = self._make_pm_with_frames(timestamps, shifted)
+        pairs = [(t, t) for t in range(0, 4001, 800)]
+        pairs[2] = (1600, 1660)
+        checked = {pair: 2 for pair in pairs}
+        checked.update({(1640, 1660): 18, (1600, 1620): None})
+        with patch.object(pm, "_normalize_extracted", return_value=({}, {})):
+            self.assertEqual(pm._refine_sampled_pairs(pairs, checked), pairs)
+            checked[1640, 1660] = 4
+            self.assertEqual(pm._refine_sampled_pairs(pairs, checked)[2], (1640, 1660))
+
+    def test_sampled_anchor_does_not_hide_an_offset_step(self):
+        pm = self._make_pm_with_frames(list(range(0, 4040, 40)), list(range(0, 4040, 40)))
+        pairs = [(t, t) for t in range(0, 4001, 800)]
+        pairs[2] = (1600, 1720)
+        with patch.object(pm.frame_comparison, "prefetch") as extract:
+            self.assertEqual(pm._refine_sampled_pairs(pairs, {}), pairs)
+        extract.assert_not_called()
+
+    def test_no_cuts_sample_budget_and_no_duplicate_verification(self):
+        pm = self._make_pair_matcher()
+        for side in (pm.lhs, pm.rhs):
+            side.all_frames = {i * 40: {"frame_id": i, "path": None} for i in range(321)}
+
+        def extract(_path, directory, ranges, frames, *_args, **_kwargs):
+            for start, end in ranges:
+                self.assertEqual(start, end)
+                frame = frames[start * 40]
+                self.assertIsNone(frame["path"])
+                path = os.path.join(directory, f"{start}.png")
+                frame["path"] = path
+                self.assertTrue(cv.imwrite(path, np.full((128, 128), 70, np.uint8)))
+
+        with patch.object(pm.frame_comparison, "extract_frames", side_effect=extract), \
+             patch("twotone.tools.melt.picture_geometry.compare", return_value=None) as verify:
+            pm._extract_scene_frames([], [])
+            with self.assertRaisesRegex(RuntimeError, "No matching pairs"):
+                pm._match_key_frames({}, {})
+        self.assertEqual(verify.call_count, 1)
+        for side in (pm.lhs, pm.rhs):
+            self.assertEqual(len(side.normalized_frames), 17)
 
     @staticmethod
     def _validate(result: SegmentsMappingResult) -> None:
@@ -129,6 +231,64 @@ class PairMatcherUnitTest(unittest.TestCase):
             [call.args[0] for call in pm.media_analysis.probe.call_args_list],
             [pm.lhs.path, pm.rhs.path],
         )
+
+    def test_constructor_reads_display_aspect_with_sample_aspect_ratio(self):
+        """An anamorphic 720x576 stream is displayed 16:9, a square-pixel one as stored."""
+        probes = {
+            "/fake/lhs.mp4": ({"streams": [{"index": 0, "sample_aspect_ratio": "64:45"}]},
+                              {"fps": "25", "width": 720, "height": 576, "tid": 0}),
+            "/fake/rhs.mp4": ({"streams": [{"index": 0, "sample_aspect_ratio": "1:1"}]},
+                              {"fps": "25", "width": 1920, "height": 656, "tid": 0}),
+        }
+        wd = files_utils.Workspace.temporary()
+        self.addCleanup(wd.close)
+        session = Mock(spec=media_analysis.MediaAnalysisSession)
+        session.probe.side_effect = lambda path: media_analysis.MediaProbeResult(
+            path, probes[path][0], None, {"video": [probes[path][1]]},
+        )
+
+        pm = PairMatcher(
+            interruption=generic_utils.InterruptibleProcess(),
+            wd=wd.root,
+            lhs_path="/fake/lhs.mp4",
+            rhs_path="/fake/rhs.mp4",
+            logger=logging.getLogger("test.PairMatcher"),
+            media_analysis_session=session,
+        )
+
+        self.assertAlmostEqual(pm.lhs.display_aspect, 16 / 9)
+        self.assertAlmostEqual(pm.rhs.display_aspect, 1920 / 656)
+
+    def test_normalize_image_keeps_display_aspect(self):
+        """Comparison images keep the displayed picture geometry instead of a square."""
+        workspace = files_utils.Workspace.temporary()
+        self.addCleanup(workspace.close)
+        source = os.path.join(workspace.root, "frame.png")
+        cv.imwrite(source, np.full((100, 200), 128, dtype=np.uint8))
+
+        for display_aspect, expected_width in ((4.0, 1024), (None, 512)):
+            with self.subTest(display_aspect=display_aspect):
+                target = os.path.join(workspace.root, f"normalized_{display_aspect}.png")
+                frame_comparison.normalize_image(source, target, display_aspect)
+                self.assertEqual(
+                    cv.imread(target, cv.IMREAD_GRAYSCALE).shape,
+                    (frame_comparison.NORMALIZED_HEIGHT, expected_width),
+                )
+
+    def test_reject_outliers_is_deterministic(self):
+        """Two equally supported timelines must not be picked at random.
+
+        Repeated runs on one file pair have to keep the same scene anchors.
+        """
+        pm = self._make_pair_matcher()
+        pairs = (
+            [(index * 1000, index * 1000) for index in range(10)]
+            + [(index * 1000 + 500, index * 1000 + 60500) for index in range(10)]
+        )
+
+        outcomes = {tuple(pm._reject_outliers(list(pairs))) for _ in range(30)}
+
+        self.assertEqual(len(outcomes), 1)
 
     @staticmethod
     def _make_frames(timestamps: list[int], prefix: str = "fake") -> dict[int, dict]:
@@ -492,289 +652,6 @@ class PairMatcherUnitTest(unittest.TestCase):
             self.assertFalse(pm._scans_have_identical_timeline_content(scan, scan))
 
         normalize.assert_not_called()
-
-    def test_single_pair_boundary_search_uses_rhs_over_lhs_fps_ratio(self):
-        search = self._make_boundary_search(lhs_fps=25.0, rhs_fps=50.0)
-        lhs = self._make_frames([0, 500, 1000, 1500], "lhs")
-        rhs = self._make_frames([0, 500, 1000, 1500], "rhs")
-        ratios = []
-
-        def keep_boundary(context, _gap_seconds):
-            ratios.append(context.ratio)
-            return context.anchor, False
-
-        with patch.object(search, "_edge_content_matches", return_value=False), \
-             patch.object(search, "_find_boundary", side_effect=keep_boundary):
-            search.look_for_boundaries(
-                lhs,
-                rhs,
-                (1000, 500),
-                (1000, 500),
-                cutoff=20,
-                extrapolate=False,
-            )
-
-        self.assertEqual(ratios, [2.0, 2.0])
-
-    # ---- _extrapolate_through_low_entropy ----
-
-    def test_extrapolate_pure_low_entropy_lhs_extends(self):
-        """When all frames between boundary and edge are low-entropy, extrapolation happens."""
-        search = self._make_boundary_search()
-
-        # 100 frames at 40ms intervals from 0..3960ms
-        lhs_keys = list(range(0, 4000, 40))
-        rhs_keys = list(range(0, 4000, 40))
-        lhs = self._make_frames(lhs_keys)
-        rhs = self._make_frames(rhs_keys)
-
-        boundary = (2000, 2000)
-
-        with patch.object(frame_comparison, 'is_rich', return_value=False):
-            result = search.extrapolate_through_low_entropy(
-                lhs, rhs, boundary, ratio=1.0,
-                direction=-1, entered_low_entropy=True,
-            )
-
-        # Should extrapolate to LHS edge (0ms) and snap RHS to nearest frame
-        self.assertEqual(result[0], 0)
-        self.assertEqual(result[1], 0)
-
-    def test_extrapolate_not_entered_low_entropy_noop(self):
-        """When entered_low_entropy=False, boundary is returned unchanged."""
-        search = self._make_boundary_search()
-        lhs = self._make_frames([0, 1000, 2000])
-        rhs = self._make_frames([0, 1000, 2000])
-        boundary = (1000, 1000)
-
-        result = search.extrapolate_through_low_entropy(
-            lhs, rhs, boundary, ratio=1.0,
-            direction=-1, entered_low_entropy=False,
-        )
-
-        self.assertEqual(result, boundary)
-
-    def test_extrapolate_all_high_entropy_gap_refuses(self):
-        """When all gap frames are high-entropy, extrapolation is refused."""
-        search = self._make_boundary_search()
-        lhs = self._make_frames(list(range(0, 4000, 40)))
-        rhs = self._make_frames(list(range(0, 4000, 40)))
-        boundary = (2000, 2000)
-
-        with patch.object(frame_comparison, 'is_rich', return_value=True):
-            result = search.extrapolate_through_low_entropy(
-                lhs, rhs, boundary, ratio=1.0,
-                direction=-1, entered_low_entropy=True,
-            )
-
-        self.assertEqual(result, boundary)
-
-    def test_extrapolate_noise_below_5pct_accepts(self):
-        """When < 5% of gap frames are high-entropy, extrapolation proceeds."""
-        search = self._make_boundary_search()
-
-        # 200 frames from 0..7960ms at 40ms intervals
-        lhs_keys = list(range(0, 8000, 40))
-        rhs_keys = list(range(0, 8000, 40))
-        lhs = self._make_frames(lhs_keys)
-        rhs = self._make_frames(rhs_keys)
-
-        boundary = (4000, 4000)
-        # Gap: frames 0..3960 (100 frames), make 3 of them (3%) "rich"
-        noisy_timestamps = {120, 2000, 3600}  # 3 out of 100 = 3%
-
-        def mock_is_rich(path: str) -> bool:
-            ts = int(path.split("/")[-1].replace(".png", ""))
-            return ts in noisy_timestamps
-
-        with patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich):
-            result = search.extrapolate_through_low_entropy(
-                lhs, rhs, boundary, ratio=1.0,
-                direction=-1, entered_low_entropy=True,
-            )
-
-        # Should extrapolate — 3% noise is below 5% threshold
-        self.assertEqual(result[0], 0)
-
-    def test_extrapolate_noise_above_5pct_refuses(self):
-        """When > 5% of gap frames are high-entropy, extrapolation is refused."""
-        search = self._make_boundary_search()
-
-        lhs_keys = list(range(0, 8000, 40))
-        rhs_keys = list(range(0, 8000, 40))
-        lhs = self._make_frames(lhs_keys)
-        rhs = self._make_frames(rhs_keys)
-
-        boundary = (4000, 4000)
-        # Gap: frames 0..3960 (100 frames), make 10 of them (10%) "rich"
-        noisy_timestamps = set(range(0, 400, 40))  # 10 out of 100 = 10%
-
-        def mock_is_rich(path: str) -> bool:
-            ts = int(path.split("/")[-1].replace(".png", ""))
-            return ts in noisy_timestamps
-
-        with patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich):
-            result = search.extrapolate_through_low_entropy(
-                lhs, rhs, boundary, ratio=1.0,
-                direction=-1, entered_low_entropy=True,
-            )
-
-        # Should refuse — 10% noise exceeds 5% threshold
-        self.assertEqual(result, boundary)
-
-    def test_extrapolate_end_direction(self):
-        """Extrapolation works in the forward (end) direction too."""
-        search = self._make_boundary_search()
-
-        lhs_keys = list(range(0, 8000, 40))
-        rhs_keys = list(range(0, 8000, 40))
-        lhs = self._make_frames(lhs_keys)
-        rhs = self._make_frames(rhs_keys)
-
-        boundary = (4000, 4000)
-
-        with patch.object(frame_comparison, 'is_rich', return_value=False):
-            result = search.extrapolate_through_low_entropy(
-                lhs, rhs, boundary, ratio=1.0,
-                direction=1, entered_low_entropy=True,
-            )
-
-        # Should extrapolate to LHS end edge
-        self.assertEqual(result[0], lhs_keys[-1])
-
-    def test_extrapolate_rhs_high_entropy_refuses(self):
-        """When LHS is low-entropy but RHS gap is high-entropy, extrapolation is refused."""
-        search = self._make_boundary_search()
-
-        lhs_keys = list(range(0, 8000, 40))
-        rhs_keys = list(range(0, 8000, 40))
-        lhs = self._make_frames(lhs_keys, prefix="lhs")
-        rhs = self._make_frames(rhs_keys, prefix="rhs")
-
-        boundary = (4000, 4000)
-
-        def smart_mock(path: str) -> bool:
-            if path.startswith("/lhs/"):
-                return False   # LHS gap: all low-entropy
-            if path.startswith("/rhs/"):
-                return True    # RHS gap: all high-entropy
-            return False
-
-        with patch.object(frame_comparison, 'is_rich', side_effect=smart_mock):
-            result = search.extrapolate_through_low_entropy(
-                lhs, rhs, boundary, ratio=1.0,
-                direction=-1, entered_low_entropy=True,
-            )
-
-        # RHS is all high-entropy → should refuse
-        self.assertEqual(result, boundary)
-
-    # ---- snap_to_edges ----
-
-    def test_snap_within_4_frames_snaps(self):
-        """Pairs within 4 frames of edge should snap to video boundary."""
-        search = self._make_boundary_search(lhs_fps=25.0, rhs_fps=25.0)
-        # threshold = 4 * 1000 / 25 = 160ms
-
-        search.lhs.all_frames = self._make_frames([0, 40, 80, 100, 5000, 9900, 9960, 10000])
-        search.rhs.all_frames = self._make_frames([0, 40, 80, 100, 5000, 9900, 9960, 10000])
-
-        matching_pairs = [(100, 100), (5000, 5000), (9900, 9900)]
-
-        with patch.object(video_utils, 'get_video_duration', return_value=10000):
-            result = search.snap_to_edges(matching_pairs, snap_frames=4)
-
-        # 100ms is within 160ms threshold → snap to 0
-        self.assertEqual(result[0], (0, 0))
-        # 10000 - 9900 = 100ms is within 160ms threshold → snap to duration
-        self.assertEqual(result[-1], (10000, 10000))
-
-    def test_snap_beyond_4_frames_no_snap(self):
-        """Pairs beyond 4 frames of edge should NOT snap."""
-        search = self._make_boundary_search(lhs_fps=25.0, rhs_fps=25.0)
-        # threshold = 160ms
-
-        search.lhs.all_frames = self._make_frames([0, 200, 5000, 9700, 10000])
-        search.rhs.all_frames = self._make_frames([0, 200, 5000, 9700, 10000])
-
-        matching_pairs = [(200, 200), (5000, 5000), (9700, 9700)]
-
-        with patch.object(video_utils, 'get_video_duration', return_value=10000):
-            result = search.snap_to_edges(matching_pairs, snap_frames=4)
-
-        # 200ms > 160ms → no snap
-        self.assertEqual(result[0], (200, 200))
-        # 10000 - 9700 = 300ms > 160ms → no snap
-        self.assertEqual(result[-1], (9700, 9700))
-
-    def test_snap_asymmetric_fps(self):
-        """With different FPS per side, thresholds apply independently."""
-        search = self._make_boundary_search(lhs_fps=25.0, rhs_fps=50.0)
-        # LHS threshold = 4 * 1000 / 25 = 160ms
-        # RHS threshold = 4 * 1000 / 50 = 80ms
-
-        search.lhs.all_frames = self._make_frames([0, 100, 5000, 10000])
-        search.rhs.all_frames = self._make_frames([0, 90, 5000, 10000])
-
-        matching_pairs = [(100, 90), (5000, 5000)]
-
-        with patch.object(video_utils, 'get_video_duration', return_value=10000):
-            result = search.snap_to_edges(matching_pairs, snap_frames=4)
-
-        # LHS: 100ms <= 160ms → snaps
-        self.assertEqual(result[0][0], 0)
-        # RHS: 90ms > 80ms → does NOT snap
-        self.assertEqual(result[0][1], 90)
-
-    def test_snap_uses_video_track_length_not_container_duration(self):
-        """The last pair snaps to the video's end, not a longer container end."""
-        search = self._make_boundary_search(lhs_fps=25.0, rhs_fps=25.0)
-        # The container also spans an audio track that outlasts the video.
-        search.lhs.duration_ms = 9960
-        search.rhs.duration_ms = 9960
-
-        search.lhs.all_frames = self._make_frames([0, 40, 80, 100, 5000, 9900, 9960])
-        search.rhs.all_frames = self._make_frames([0, 40, 80, 100, 5000, 9900, 9960])
-
-        matching_pairs = [(100, 100), (5000, 5000), (9900, 9900)]
-
-        with patch.object(video_utils, 'get_video_duration', return_value=10000):
-            result = search.snap_to_edges(matching_pairs, snap_frames=4)
-
-        self.assertEqual(result[0], (0, 0))
-        self.assertEqual(result[-1], (9960, 9960))
-
-    def test_snap_measures_last_edge_from_the_first_decoded_frame(self):
-        """A video starting at 2 s with a 4 s track ends at 6 s, not 4 s."""
-        search = self._make_boundary_search(lhs_fps=25.0, rhs_fps=25.0)
-        search.lhs.duration_ms = 4000
-        search.rhs.duration_ms = 4000
-        keys = list(range(2000, 6000, 40))
-        search.lhs.all_frames = self._make_frames(keys)
-        search.rhs.all_frames = self._make_frames(keys)
-
-        matching_pairs = [(2000, 2000), (4000, 4000), (5920, 5920)]
-
-        with patch.object(video_utils, 'get_video_duration', return_value=6000):
-            result = search.snap_to_edges(matching_pairs, snap_frames=4)
-
-        self.assertEqual(result, [(2000, 2000), (4000, 4000), (6000, 6000)])
-
-    def test_snap_never_moves_the_last_pair_inward(self):
-        """A track length shorter than the decoded frames keeps the last pair."""
-        search = self._make_boundary_search(lhs_fps=25.0, rhs_fps=25.0)
-        search.lhs.duration_ms = 9000
-        search.rhs.duration_ms = 9000
-        keys = list(range(0, 10000, 40))
-        search.lhs.all_frames = self._make_frames(keys)
-        search.rhs.all_frames = self._make_frames(keys)
-
-        matching_pairs = [(400, 400), (5000, 5000), (9920, 9920)]
-
-        with patch.object(video_utils, 'get_video_duration', return_value=10000):
-            result = search.snap_to_edges(matching_pairs, snap_frames=4)
-
-        self.assertEqual(result[-1], (9920, 9920))
 
     # ---- detect_global_linear ----
     #
@@ -1175,7 +1052,7 @@ class PairMatcherUnitTest(unittest.TestCase):
             for ts, info in probed_metadata.items():
                 info["path"] = f"{target_dir}/{ts}.png"
 
-        def fake_normalize(frames_info, wd, desc="Normalizing frames", prefix=""):
+        def fake_normalize(frames_info, wd, *, display_aspect, desc="Normalizing frames", prefix=""):
             return {
                 ts: {"path": f"{wd}/{prefix}{ts}.png", "frame_id": info["frame_id"]}
                 for ts, info in frames_info.items()
@@ -1190,10 +1067,8 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch('twotone.tools.melt.pair_matcher.DebugRoutines') as debug_cls, \
              patch.object(frame_comparison.FrameComparison, 'normalize_frames', side_effect=fake_normalize), \
              patch.object(PairMatcher, '_make_pairs', return_value=[(40, 40)]), \
-             patch.object(PairMatcher, 'detect_global_linear', return_value=fit), \
-             patch.object(BoundarySearch, 'extrapolate_and_verify_global_linear', return_value=extrapolated_pairs) as extrap, \
-             patch.object(PairMatcher, '_extract_and_refine_boundaries', side_effect=AssertionError("refine walk must not run for global-linear")), \
-             patch.object(BoundarySearch, 'snap_to_edges', side_effect=AssertionError("edge snap must not run for global-linear")):
+             patch.object(PairMatcher, 'fit_global_linear', return_value=fit), \
+             patch.object(BoundarySearch, 'extrapolate_and_verify_global_linear', return_value=extrapolated_pairs) as extrap:
 
             debug = debug_cls.return_value
             debug.dump_frames.return_value = None
@@ -1235,7 +1110,7 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch.object(pm, '_log_relation_diagnostics'), \
              patch.object(
                  PairMatcher,
-                 'detect_global_linear',
+                 'fit_global_linear',
                  side_effect=[initial_fit, refined_fit],
              ) as detect, \
              patch.object(
@@ -1289,7 +1164,7 @@ class PairMatcherUnitTest(unittest.TestCase):
              ), \
              patch.object(
                  PairMatcher,
-                 'detect_global_linear',
+                 'fit_global_linear',
                  side_effect=[initial_fit, cleaned_fit],
              ), \
              patch.object(
@@ -1365,23 +1240,30 @@ class PairMatcherUnitTest(unittest.TestCase):
                  side_effect=AssertionError("obsolete fit used for boundary prediction"),
              ), \
              patch.object(
-                 pm,
-                 '_extract_and_refine_boundaries',
-                 return_value=refined_pairs,
-             ) as refine_boundaries, \
-             patch.object(pm.boundary_search, 'snap_to_edges', return_value=refined_pairs), \
+                 pm.frame_comparison,
+                 'extract_frames',
+                 side_effect=AssertionError("unresolved mapping extracted boundary frames"),
+             ), \
              patch('twotone.tools.melt.pair_matcher.DebugRoutines'):
             result = pm.create_segments_mapping()
 
+        # Smooth timing variation the refinement exposed is not evidence of
+        # variable playback speed: without a certified relation the mapping
+        # stays unresolved and no boundary search runs.
         self.assertEqual(result.mapping, refined_pairs)
-        self.assertEqual(result.relation, MappingRelation.GENERIC)
+        self.assertEqual(result.relation, MappingRelation.UNRESOLVED)
         self.assertIsNone(result.frame_slope)
-        refine_boundaries.assert_called_once()
+        self.assertRegex(result.unresolved_reason, r"lie off the best line")
 
-    def test_create_segments_mapping_reports_generic_content_gaps(self):
-        # 20 s of the source are missing between the second and third pair.
-        pairs = [(0, 0), (100000, 100000), (200000, 180000), (300000, 280000)]
-        pm = self._make_pair_matcher()
+    def test_create_segments_mapping_leaves_uncertified_pairs_unresolved(self):
+        # 25 fps anchors 100 s apart; from the tenth interval on the source
+        # lacks 15 frames (600 ms).  One line does not fit, and the time-domain
+        # max(2000 ms, 2%) tolerance would not notice the step either.
+        pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=25.0)
+        pm.lhs.all_frames = self._make_frames(list(range(0, 1900001, 40)), prefix="lhs")
+        pm.rhs.all_frames = self._make_frames(list(range(0, 1900001, 40)), prefix="rhs")
+        pairs = [(i * 100000, i * 100000 - (600 if i >= 10 else 0)) for i in range(20)]
+        self.assertEqual(matching_analysis.find_content_discontinuities(pairs), [])
 
         with patch.object(pm, '_analysis_result_for'), \
              patch.object(pm, '_detect_scenes', return_value=([], [])), \
@@ -1390,16 +1272,19 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch.object(pm, '_normalize_extracted', return_value=({}, {})), \
              patch.object(pm, '_match_key_frames', return_value=pairs), \
              patch.object(pm, '_log_relation_diagnostics'), \
-             patch.object(pm, 'detect_global_linear', return_value=None), \
-             patch.object(pm, '_extract_and_refine_boundaries', return_value=pairs), \
-             patch.object(pm.boundary_search, 'snap_to_edges', return_value=pairs), \
+             patch.object(
+                 pm.frame_comparison,
+                 'extract_frames',
+                 side_effect=AssertionError("unresolved mapping extracted boundary frames"),
+             ), \
              patch('twotone.tools.melt.pair_matcher.DebugRoutines'):
             result = pm.create_segments_mapping()
 
-        self.assertEqual(result.relation, MappingRelation.GENERIC)
-        self.assertEqual(
-            [gap[:4] for gap in result.generic_content_discontinuities],
-            [(100000, 200000, 100000, 180000)],
+        self.assertEqual(result.relation, MappingRelation.UNRESOLVED)
+        self.assertEqual(result.mapping, pairs)
+        self.assertRegex(
+            result.unresolved_reason,
+            r"^\d+% of 20 matched pairs lie off the best line \(limit 25%\)$",
         )
         self.assertEqual(result.content_discontinuities, ())
 
@@ -1545,7 +1430,7 @@ class PairMatcherUnitTest(unittest.TestCase):
                 if refine:
                     # Refinement can also expose smooth timing variation that
                     # invalidates the fit. The independent PTS step must still
-                    # block generic boundary search and audio execution.
+                    # be reported and block audio execution.
                     initial_pairs[9] = (900000, 899400)
                     pairs = sorted({
                         *initial_pairs,
@@ -1567,7 +1452,6 @@ class PairMatcherUnitTest(unittest.TestCase):
                      ), \
                      patch.object(debug_routines, 'summarize_pairs'), \
                      patch.object(pm.boundary_search, 'extrapolate_and_verify_global_linear', return_value=pairs) as extrapolate, \
-                     patch.object(pm, '_extract_and_refine_boundaries', return_value=pairs) as generic, \
                      patch('twotone.tools.melt.pair_matcher.DebugRoutines') as debug_type:
                     debug_type.return_value.dump_timing_discontinuities.return_value = "/tmp/timing-debug"
                     result = pm.create_segments_mapping()
@@ -1580,7 +1464,6 @@ class PairMatcherUnitTest(unittest.TestCase):
                 )
                 debug_type.return_value.dump_timing_discontinuities.assert_called_once()
                 extrapolate.assert_not_called()
-                generic.assert_not_called()
 
     def test_create_segments_mapping_preserves_linear_pts_with_nominal_fps_rounding(self):
         pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=24.99)
@@ -1650,7 +1533,7 @@ class PairMatcherUnitTest(unittest.TestCase):
         def side(images):
             return VerifySide(
                 MatchingSide.create("/fake", "#1", 25.0, None, "/fake_wd"),
-                crop_fn=None, comparison_cache=dict(images),
+                comparison_cache=dict(images),
             )
 
         return BoundaryVerifyContext(
@@ -1898,6 +1781,22 @@ class PairMatcherUnitTest(unittest.TestCase):
         self.assertEqual(result[0], (3000, 3000))
         self.assertEqual(result[-1], (6000, 6000))
 
+    def test_resampled_boundary_can_verify_neighbours_on_either_side_but_not_replace_the_edge(self):
+        timestamps = list(range(0, 4040, 40))
+        pm = self._make_pm_with_frames(timestamps, timestamps)
+        pm.frame_comparison.verify_geometry = True
+
+        def matches(_context, left, right):
+            # Two interior pictures were dropped, one on each side.
+            # Only a shifted left picture would match the unrelated edge.
+            return (left, right) in {(40, 0), (520, 480), (960, 1000)}
+
+        with self._patch_verify_ctx(), \
+             patch.object(pm.frame_comparison, "boundary_content_matches", side_effect=matches):
+            result = pm.boundary_search.extrapolate_and_verify_global_linear([(1440, 1440), (4000, 4000)])
+        self.assertEqual(result[0], (480, 480))
+        self.assertEqual(pm.boundary_search.support[result[0]], (520, 480))
+
     def test_verified_extrapolation_recovers_after_temporary_degradation(self):
         """A bounded blurry region must not hide matching rich content before it."""
         pm = self._make_pm_with_frames(
@@ -2089,205 +1988,13 @@ class PairMatcherUnitTest(unittest.TestCase):
     def test_boundary_comparison_propagates_extraction_failure(self):
         pm = self._make_pair_matcher()
         pm.lhs.all_frames = {501: {"path": None, "frame_id": 12}}
-        side = VerifySide(pm.lhs, crop_fn=None)
+        side = VerifySide(pm.lhs)
         with patch.object(video_utils, "extract_frames_at_ranges",
                           side_effect=RuntimeError("missing frame at 501ms")) as extract:
             with self.assertRaisesRegex(RuntimeError, "missing frame at 501ms"):
                 pm.frame_comparison.comparison_image(side, 501)
         extract.assert_called_once()
         self.assertNotIn(501, side.comparison_cache)
-
-    # ---- _look_for_boundaries: look_ahead robustness ----
-
-    @staticmethod
-    def _mock_phash_always_match():
-        """Return a context manager that replaces PhashCache with an always-matching stub."""
-        class FakeHash:
-            def __sub__(self, other): return 0
-            def __abs__(self): return 0
-        class FakePhashCache:
-            def __init__(self, hash_size=16): pass
-            def get(self, path): return FakeHash()
-        return patch('twotone.tools.melt.boundary_search.PhashCache', FakePhashCache)
-
-    def test_boundary_search_survives_transient_dark_frame(self):
-        """A single dark frame at a scene cut should not stop boundary search."""
-        pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=25.0)
-
-        lhs_keys = list(range(0, 10000, 40))
-        rhs_keys = list(range(0, 10000, 40))
-        lhs = self._make_frames(lhs_keys)
-        rhs = self._make_frames(rhs_keys)
-
-        dark_timestamps = {3000}
-
-        def mock_is_rich(path: str) -> bool:
-            ts = int(path.split("/")[-1].replace(".png", ""))
-            return ts not in dark_timestamps
-
-        first = (5000, 5000)
-        last = (8000, 8000)
-
-        with (
-            patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich),
-            patch.object(pm.boundary_search, '_edge_content_matches', return_value=True),
-            self._mock_phash_always_match(),
-        ):
-            result_first, _ = pm.boundary_search.look_for_boundaries(
-                lhs, rhs, first, last, cutoff=16, extrapolate=False,
-            )
-
-        self.assertLess(result_first[0], 3000,
-            "Boundary should extend past the transient dark frame at 3000ms")
-
-    def test_boundary_search_stops_at_sustained_dark_zone(self):
-        """A sustained dark zone (>1.5s of dark frames) should stop the search."""
-        pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=25.0)
-
-        lhs_keys = list(range(0, 10000, 40))
-        rhs_keys = list(range(0, 10000, 40))
-        lhs = self._make_frames(lhs_keys)
-        rhs = self._make_frames(rhs_keys)
-
-        dark_zone = {ts for ts in lhs_keys if ts <= 2500}
-
-        def mock_is_rich(path: str) -> bool:
-            ts = int(path.split("/")[-1].replace(".png", ""))
-            return ts not in dark_zone
-
-        first = (5000, 5000)
-        last = (8000, 8000)
-
-        with (
-            patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich),
-            patch.object(pm.boundary_search, '_edge_content_matches', return_value=True),
-            self._mock_phash_always_match(),
-        ):
-            result_first, _ = pm.boundary_search.look_for_boundaries(
-                lhs, rhs, first, last, cutoff=16, extrapolate=False,
-            )
-
-        self.assertGreaterEqual(result_first[0], 2500,
-            "Boundary should not extend into a sustained dark zone")
-
-    def test_boundary_search_consecutive_scene_cuts_dont_stop(self):
-        """Two brief dark frames close together should not stop the search."""
-        pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=25.0)
-
-        lhs_keys = list(range(0, 10000, 40))
-        rhs_keys = list(range(0, 10000, 40))
-        lhs = self._make_frames(lhs_keys)
-        rhs = self._make_frames(rhs_keys)
-
-        dark_timestamps = {3000, 3200}
-
-        def mock_is_rich(path: str) -> bool:
-            ts = int(path.split("/")[-1].replace(".png", ""))
-            return ts not in dark_timestamps
-
-        first = (5000, 5000)
-        last = (8000, 8000)
-
-        with (
-            patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich),
-            patch.object(pm.boundary_search, '_edge_content_matches', return_value=True),
-            self._mock_phash_always_match(),
-        ):
-            result_first, _ = pm.boundary_search.look_for_boundaries(
-                lhs, rhs, first, last, cutoff=16, extrapolate=False,
-            )
-
-        self.assertLess(result_first[0], 3000,
-            "Boundary should extend past two isolated dark frames")
-
-    def test_boundary_search_jumps_over_mid_movie_dark_zone(self):
-        """A dark zone in the middle of matching content should be jumped over.
-
-        This reproduces the Jumanji scenario: content matches before and after
-        a sustained dark zone (scene transition), so the walk should continue
-        past the dark zone rather than declaring it a boundary.
-        """
-        pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=25.0)
-
-        # 500 frames at 40ms intervals: 0..19960ms
-        lhs_keys = list(range(0, 20000, 40))
-        rhs_keys = list(range(0, 20000, 40))
-        lhs = self._make_frames(lhs_keys)
-        rhs = self._make_frames(rhs_keys)
-
-        # Sustained dark zone from 8000ms..10000ms (2s, ~50 frames)
-        dark_zone = {ts for ts in lhs_keys if 8000 <= ts <= 10000}
-
-        def mock_is_rich(path: str) -> bool:
-            ts = int(path.split("/")[-1].replace(".png", ""))
-            return ts not in dark_zone
-
-        first = (14000, 14000)
-        last = (18000, 18000)
-
-        with (
-            patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich),
-            patch.object(pm.boundary_search, '_edge_content_matches', return_value=True),
-            self._mock_phash_always_match(),
-        ):
-            result_first, _ = pm.boundary_search.look_for_boundaries(
-                lhs, rhs, first, last, cutoff=16, extrapolate=False,
-            )
-
-        # The walk should have jumped over the dark zone at 8000-10000ms
-        # and found matches before it, reaching near the video start.
-        self.assertLess(result_first[0], 8000,
-            "Boundary should jump over mid-movie dark zone and find earlier matches")
-
-    def test_boundary_search_stops_when_content_differs_after_dark_zone(self):
-        """When content on the other side of a dark zone does NOT match,
-        the walk should stop (dark zone is the real boundary).
-        """
-        pm = self._make_pair_matcher(lhs_fps=25.0, rhs_fps=25.0)
-
-        lhs_keys = list(range(0, 20000, 40))
-        rhs_keys = list(range(0, 20000, 40))
-        lhs = self._make_frames(lhs_keys)
-        rhs = self._make_frames(rhs_keys)
-
-        # Dark zone from 8000ms..10000ms
-        dark_zone = {ts for ts in lhs_keys if 8000 <= ts <= 10000}
-
-        def mock_is_rich(path: str) -> bool:
-            ts = int(path.split("/")[-1].replace(".png", ""))
-            return ts not in dark_zone
-
-        first = (14000, 14000)
-        last = (18000, 18000)
-
-        class SelectivePhashCache:
-            """Phash that matches for ts > 10000 but fails for ts <= 8000."""
-            def __init__(self, hash_size=16): pass
-            def get(self, path):
-                ts = int(path.split("/")[-1].replace(".png", ""))
-                return type('Hash', (), {
-                    'value': ts,
-                    '__sub__': lambda s, o: 0 if s.value > 10000 or o.value > 10000 else 99,
-                    '__abs__': lambda s: s,
-                    '__lt__': lambda s, o: s.value < (o if isinstance(o, (int, float)) else o.value),
-                    '__le__': lambda s, o: s.value <= (o if isinstance(o, (int, float)) else o.value),
-                    '__gt__': lambda s, o: s.value > (o if isinstance(o, (int, float)) else o.value),
-                    '__int__': lambda s: s.value,
-                    '__float__': lambda s: float(s.value),
-                })()
-
-        with (
-            patch.object(frame_comparison, 'is_rich', side_effect=mock_is_rich),
-            patch.object(pm.boundary_search, '_edge_content_matches', return_value=True),
-            patch('twotone.tools.melt.boundary_search.PhashCache', SelectivePhashCache),
-        ):
-            result_first, _ = pm.boundary_search.look_for_boundaries(
-                lhs, rhs, first, last, cutoff=16, extrapolate=False,
-            )
-
-        # Content doesn't match after the dark zone — walk should stop at/near it
-        self.assertGreaterEqual(result_first[0], 8000,
-            "Boundary should stop at dark zone when content doesn't match on the other side")
 
     # ---- find_content_discontinuities ----
 
@@ -2770,9 +2477,9 @@ class PairMatcherUnitTest(unittest.TestCase):
              patch.object(pm.frame_comparison, 'normalize_frames', side_effect=normalize), \
              patch.object(pm, '_make_pairs', side_effect=match) as matching, \
              patch.object(
-                 matching_analysis,
-                 'timeline_frame_ids',
-                 wraps=matching_analysis.timeline_frame_ids,
+                 video_timeline,
+                 'presentation_coordinates',
+                 wraps=video_timeline.presentation_coordinates,
              ) as coordinates:
             refined = pm._refine_global_linear_discontinuities(
                 original, lhs_scenes, rhs_scenes,
@@ -3130,13 +2837,12 @@ class PairMatcherUnitTest(unittest.TestCase):
         expected = [p for i, p in enumerate(base) if i not in (10, 30)]
         self.assertEqual(result, expected)
 
-    # ---- detect_global_linear on refined generic pairs ----
+    # ---- detect_global_linear on refined pairs ----
 
     def test_detect_global_linear_certifies_refined_linear_pairs(self):
         # 24 fps base vs a 25 fps frame-for-frame transfer: the refined pairs
         # lie on one line, so the detection certifies the frame relation and
-        # the implied time scale — earning the mapping the verified boundary
-        # extension in the GENERIC branch.
+        # the implied time scale.
         pm = self._make_pair_matcher(lhs_fps=24.0, rhs_fps=25.0)
         pm.lhs.all_frames = {i * 500: {"frame_id": i * 12} for i in range(121)}
         pm.rhs.all_frames = {i * 480: {"frame_id": i * 12} for i in range(121)}
@@ -3151,8 +2857,7 @@ class PairMatcherUnitTest(unittest.TestCase):
 
     def test_detect_global_linear_rejects_piecewise_refined_pairs(self):
         # 7 s of content missing on the rhs side halfway through: the pairs do
-        # not lie on one line, so no boundary predictor may be built and the
-        # edges stay where the content search left them.
+        # not lie on one line, so no boundary predictor may be built.
         pm = self._make_pair_matcher(lhs_fps=24.0, rhs_fps=24.0)
         pm.lhs.all_frames = {i * 500: {"frame_id": i * 12} for i in range(121)}
         pm.rhs.all_frames = {i * 500: {"frame_id": i * 12} for i in range(121)}
@@ -3173,7 +2878,7 @@ class SegmentsMappingResultTest(unittest.TestCase):
             lhs_all_frames={40: {"frame_id": 1, "path": None}, 0: {"frame_id": 0, "path": None},
                             80: {"frame_id": 2, "path": None}},
             rhs_all_frames={},
-            relation=MappingRelation.GENERIC,
+            relation=MappingRelation.UNRESOLVED,
             lhs_fps=25.0,
             rhs_fps=25.0,
         )

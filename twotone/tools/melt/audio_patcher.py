@@ -13,9 +13,8 @@ from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, NamedTuple
 
-from ..utils import generic_utils, process_utils, video_utils
-from .debug_routines import DebugRoutines
-from .melt_common import AudioStreamRef, FramesInfo
+from ..utils import process_utils, video_utils
+from .melt_common import AudioStreamRef
 from .track_timeline import TrackTimeline
 
 
@@ -37,16 +36,14 @@ class AudioStrategy(enum.Enum):
 
     UNSCALED = "unscaled_normalized"
     GLOBAL_TIME_SCALE = "global_time_scale"
-    SUBSEGMENT = "subsegment"
 
 
-# Raw and scaled FLAC part labels for single-part strategies; SUBSEGMENT
-# labels each part by its index.
+# Raw and scaled FLAC part labels per strategy.
 _STRATEGY_PART_LABELS = {
     AudioStrategy.GLOBAL_TIME_SCALE: ("source_trimmed", "source_scaled"),
     AudioStrategy.UNSCALED: ("source_unscaled", "source_unscaled_normalized"),
 }
-# Result transformation names for single-part strategies.
+# Result transformation names per strategy.
 _STRATEGY_TRANSFORMATIONS = {
     AudioStrategy.UNSCALED: "unscaled-normalization",
     AudioStrategy.GLOBAL_TIME_SCALE: "global-time-scale",
@@ -101,12 +98,8 @@ class AudioPatchRequest:
     source_timeline: VideoToAudioTimeline
     base_timeline: VideoToAudioTimeline | None
     fill_gaps_from_base: bool
-    lhs_frames: FramesInfo
-    rhs_frames: FramesInfo
     strategy: AudioStrategy
     output_mapping_to_video_ms: int = 0
-    # Number of mapping subsegments for SUBSEGMENT; other strategies use one.
-    segment_count: int = 1
     # Base-minus-source placement shift for UNSCALED.
     unscaled_shift_ms: int = 0
 
@@ -159,9 +152,6 @@ class AudioPatcher:
     """Decode, transform, concatenate, encode, and validate audio requests."""
 
     _SIGNIFICANT_START_CORRECTION_MS = 50
-    # Shorter subsegments are merged into a neighbour before time-scaling.
-    _MIN_SUBSEGMENT_DURATION_MS = 30_000
-    _ATEMPO_TAIL_SAMPLES = 1024
     _PREFERRED_RATIONAL_SCALE_RATE = 192000
     _MAX_RATIONAL_SCALE_RATE = 2147483647
     _AAC_STANDARD_LAYOUTS = frozenset({
@@ -177,7 +167,7 @@ class AudioPatcher:
         self.timeline = timeline
         self.workspace = timeline.workspace
         self._normalized_audio_cache: dict[
-            tuple[str, int, int | None, int | None], str
+            tuple[str, int, int | None], str
         ] = {}
 
     def reset_cache(self) -> None:
@@ -201,19 +191,6 @@ class AudioPatcher:
             segments[-1].target.end_ms,
         )
 
-        if strategy == AudioStrategy.SUBSEGMENT and request.lhs_frames and request.rhs_frames:
-            debug_dir = os.path.join(working_dir, "debug")
-            os.makedirs(debug_dir, exist_ok=True)
-            DebugRoutines(debug_dir, request.lhs_frames, request.rhs_frames).dump_pairs([
-                (
-                    segment.target.start_ms,
-                    segment.target.end_ms,
-                    segment.source.start_ms,
-                    segment.source.end_ms,
-                )
-                for segment in segments
-            ])
-
         self.logger.info(
             "Audio patch for %s (%s): base=[%d…%d] ms, source=[%d…%d] ms, segments=%d",
             self.timeline.audio_source_description(request.source_audio),
@@ -226,11 +203,8 @@ class AudioPatcher:
         )
 
         source_parts: list[_AudioPart] = []
-        for index, segment in enumerate(segments):
-            raw_label, scaled_label = _STRATEGY_PART_LABELS.get(
-                strategy,
-                (f"source_segment_{index}", f"source_segment_{index}_scaled"),
-            )
+        for segment in segments:
+            raw_label, scaled_label = _STRATEGY_PART_LABELS[strategy]
             raw_part = self._decode_audio_window(
                 request.source_audio,
                 request.source_timeline,
@@ -319,15 +293,11 @@ class AudioPatcher:
             len(source_parts),
         )
 
-        transformation = _STRATEGY_TRANSFORMATIONS.get(
-            strategy,
-            f"subsegment-atempo ({len(source_parts)} segments)",
-        )
         return AudioPatchResult(
             stream=AudioStreamRef(request.output_path, 0, 0, request.source_audio.language),
             timeline_start_ms=timeline_start_ms,
             duration_ms=actual_duration_ms,
-            transformation=transformation,
+            transformation=_STRATEGY_TRANSFORMATIONS[strategy],
         )
 
     def _build_strategy_audio_segments(
@@ -348,78 +318,11 @@ class AudioPatcher:
                     source_start_ms + request.output_interval.duration_ms,
                 ),
             )]
-        if strategy == AudioStrategy.SUBSEGMENT:
-            return self._build_audio_subsegments(
-                request.mapping,
-                request.segment_count,
-            )
-
         source_range = segment_range(request.mapping)
         return [_AudioMappingSegment(
             request.target_interval,
             TimelineInterval(source_range.rhs_start, source_range.rhs_end),
         )]
-
-    @staticmethod
-    def _build_audio_subsegments(
-        mapping: Sequence[tuple[int, int]],
-        segment_count: int,
-    ) -> list[_AudioMappingSegment]:
-        segment = segment_range(mapping)
-        target_duration = segment.lhs_end - segment.lhs_start
-        if target_duration <= 0:
-            raise RuntimeError("Audio mapping has no positive target duration.")
-
-        count = max(1, segment_count)
-        targets = [segment.lhs_start + index * target_duration // count for index in range(count + 1)]
-
-        def closest_pair(value: int) -> tuple[int, int]:
-            return min(mapping, key=lambda pair: abs(pair[0] - value))
-
-        selected_pairs: list[tuple[int, int]] = []
-        for target in targets:
-            pair = closest_pair(target)
-            if not selected_pairs or pair != selected_pairs[-1]:
-                selected_pairs.append(pair)
-
-        raw_segments = [
-            [
-                selected_pairs[index][0],
-                selected_pairs[index + 1][0],
-                selected_pairs[index][1],
-                selected_pairs[index + 1][1],
-            ]
-            for index in range(len(selected_pairs) - 1)
-            if selected_pairs[index + 1][0] > selected_pairs[index][0]
-            and selected_pairs[index + 1][1] > selected_pairs[index][1]
-        ]
-        if not raw_segments:
-            raise RuntimeError("Audio mapping cannot form a positive subsegment.")
-
-        minimum_ms = AudioPatcher._MIN_SUBSEGMENT_DURATION_MS
-        while len(raw_segments) > 1:
-            short_index = next((
-                index for index, part in enumerate(raw_segments)
-                if part[1] - part[0] < minimum_ms or part[3] - part[2] < minimum_ms
-            ), None)
-            if short_index is None:
-                break
-            if short_index == 0:
-                first, second = raw_segments[0], raw_segments[1]
-                raw_segments[1] = [first[0], second[1], first[2], second[3]]
-                del raw_segments[0]
-            else:
-                previous, current = raw_segments[short_index - 1], raw_segments[short_index]
-                raw_segments[short_index - 1] = [previous[0], current[1], previous[2], current[3]]
-                del raw_segments[short_index]
-
-        return [
-            _AudioMappingSegment(
-                TimelineInterval(part[0], part[1]),
-                TimelineInterval(part[2], part[3]),
-            )
-            for part in raw_segments
-        ]
 
     def _decode_audio_window(
         self,
@@ -434,7 +337,7 @@ class AudioPatcher:
         stream_start_ms = timeline.video_to_stream_ms(video_interval.start_ms)
         stream_end_ms = timeline.video_to_stream_ms(video_interval.end_ms)
         requested_window = TimelineInterval(stream_start_ms, stream_end_ms)
-        available_start_ms = max(0, requested_window.start_ms, timeline.audio_content_start_ms)
+        available_start_ms = max(requested_window.start_ms, timeline.audio_content_start_ms)
         available_end_ms = requested_window.end_ms
         if timeline.audio_content_end_ms is not None:
             available_end_ms = min(available_end_ms, timeline.audio_content_end_ms)
@@ -449,8 +352,8 @@ class AudioPatcher:
         self.timeline.decode_audio_stream_to_flac(
             stream,
             output_path,
-            trim_start_ms=max(0, planned_source_window.available.start_ms),
-            trim_end_ms=max(0, planned_source_window.available.end_ms),
+            trim_start_ms=planned_source_window.available.start_ms,
+            trim_end_ms=planned_source_window.available.end_ms,
             normalize_to=normalize_to,
             logger=self.logger,
         )
@@ -501,14 +404,11 @@ class AudioPatcher:
             raise RuntimeError("Audio mapping has no positive source duration.")
 
         if needs_time_scale:
-            if strategy == AudioStrategy.GLOBAL_TIME_SCALE:
-                filter_arg = self._global_time_scale_filter(
-                    source_part.duration_ms,
-                    target_duration_ms,
-                    sample_rate,
-                )
-            else:
-                filter_arg = f"atempo={source_per_base:.12g}"
+            filter_arg = self._global_time_scale_filter(
+                source_part.duration_ms,
+                target_duration_ms,
+                sample_rate,
+            )
             process_utils.raise_on_error(
                 process_utils.start_process("ffmpeg", [
                     "-y", "-i", source_part.path,
@@ -530,11 +430,6 @@ class AudioPatcher:
                     target_duration_ms,
                     label,
                     sample_rate=sample_rate,
-                    filter_tail_samples=(
-                        self._ATEMPO_TAIL_SAMPLES
-                        if strategy == AudioStrategy.SUBSEGMENT
-                        else 0
-                    ),
                 )
                 scaled_part = _AudioPart(output_path, actual_duration_ms, source_part.source_window)
             else:
@@ -711,15 +606,13 @@ class AudioPatcher:
         *,
         segment_count: int = 1,
         encoded: bool = False,
-        filter_tail_samples: int = 0,
     ) -> int:
         if sample_rate <= 0:
             raise ValueError("Audio sample rate must be positive.")
         sample_rounding_ms = math.ceil(max(1, segment_count) * 1000 / sample_rate)
         aac_frame_ms = math.ceil(1024 * 1000 / sample_rate) if encoded else 0
-        filter_tail_ms = math.ceil(max(0, filter_tail_samples) * 1000 / sample_rate)
         probe_rounding_ms = 2
-        return sample_rounding_ms + aac_frame_ms + filter_tail_ms + probe_rounding_ms
+        return sample_rounding_ms + aac_frame_ms + probe_rounding_ms
 
     def _validate_audio_duration(
         self,
@@ -730,13 +623,11 @@ class AudioPatcher:
         sample_rate: int = 48000,
         segment_count: int = 1,
         encoded: bool = False,
-        filter_tail_samples: int = 0,
     ) -> None:
         tolerance_ms = self._audio_duration_tolerance_ms(
             sample_rate,
             segment_count=segment_count,
             encoded=encoded,
-            filter_tail_samples=filter_tail_samples,
         )
         deviation_ms = abs(actual_ms - expected_ms)
         if deviation_ms > tolerance_ms:
@@ -816,57 +707,28 @@ class AudioPatcher:
         self,
         source_stream: AudioStreamRef,
         desired_end_ms: int | None = None,
-        desired_start_ms: int | None = None,
     ) -> AudioStreamRef:
         """Normalize one stream without changing its playback speed."""
         source_path = source_stream.path
         ffprobe_stream_index = source_stream.ffprobe_stream_index
-        cache_key = (source_path, ffprobe_stream_index, desired_end_ms, desired_start_ms)
+        cache_key = (source_path, ffprobe_stream_index, desired_end_ms)
         cached_path = self._normalized_audio_cache.get(cache_key)
         if cached_path is not None:
             return AudioStreamRef(cached_path, 0, 0, source_stream.language)
 
-        flac_path = self.temporary_audio_path("normalized_unscaled_flac", ffprobe_stream_index)
-        self.timeline.decode_audio_stream_to_flac(
+        flac_path = self.workspace.unique_file(f"normalized_unscaled_{ffprobe_stream_index}", "flac")
+        expected_samples = self.timeline.decode_audio_stream_to_flac(
             source_stream,
             flac_path,
             sample_fmt="s32",
+            trim_end_ms=desired_end_ms,
             logger=self.logger,
         )
-
-        prepared_flac = flac_path
-        if desired_end_ms is not None:
-            if desired_start_ms is None:
-                desired_start_ms = self.timeline.source_stream_start_offset_ms(
-                    flac_path,
-                    "audio",
-                    0,
-                )
-            window_start_ms = max(0, -desired_start_ms)
-            window_end_ms = max(window_start_ms, desired_end_ms - desired_start_ms)
-            prepared_flac = self.temporary_audio_path("normalized_unscaled_trim", ffprobe_stream_index)
-            trim_filter = (
-                f"atrim=start={window_start_ms / 1000:.6f}:end={window_end_ms / 1000:.6f},"
-                "asetpts=PTS-STARTPTS"
-            )
-            process_utils.raise_on_error(
-                process_utils.start_process("ffmpeg", [
-                    "-y", "-i", flac_path, "-map", "0:a:0",
-                    "-filter:a", trim_filter,
-                    "-sample_fmt", "s32", "-c:a", "flac", prepared_flac,
-                ], show_progress=True,
-                    progress_description=(
-                        f"Trimming FLAC from {self.timeline.audio_source_description(source_stream)} "
-                        f"to {generic_utils.ms_to_time(window_start_ms)}-"
-                        f"{generic_utils.ms_to_time(window_end_ms)}"
-                    ),
-                    logger=self.logger)
-            )
 
         output_path = self.temporary_audio_path("normalized_unscaled_audio", ffprobe_stream_index)
         channel_layout = self._get_audio_channel_layout(source_stream)
         self._concat_and_encode(
-            [prepared_flac],
+            [flac_path],
             self.workspace.unique_file(
                 f"normalized_unscaled_concat_{ffprobe_stream_index}",
                 "txt",
@@ -880,5 +742,14 @@ class AudioPatcher:
             logger=self.logger,
         )
 
+        encoded = self.timeline.audio_coverage(output_path, 0)
+        if encoded.progression_error:
+            raise RuntimeError(f"Normalized audio: {encoded.progression_error}")
+        # A muxer without trailing discard signalling can expose up to
+        # one incomplete AAC access unit. Lost samples are never acceptable.
+        if not expected_samples <= encoded.sample_count < expected_samples + 1024:
+            raise RuntimeError(
+                f"Normalized audio has {encoded.sample_count} samples, expected {expected_samples}."
+            )
         self._normalized_audio_cache[cache_key] = output_path
         return AudioStreamRef(output_path, 0, 0, source_stream.language)

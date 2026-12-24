@@ -5,30 +5,31 @@ import os
 from collections.abc import Callable, Sequence
 from functools import partial
 from math import isfinite
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import numpy as np
 from sklearn.linear_model import LinearRegression, RANSACRegressor
 from tqdm import tqdm
 
 from ..utils import generic_utils, image_utils, media_analysis
-from . import debug_routines, frame_comparison, matching_analysis
+from . import debug_routines, frame_comparison, matching_analysis, sample_retrieval, video_timeline
 from .boundary_search import BoundarySearch
 from .debug_routines import DebugRoutines
 from .frame_comparison import FrameComparison, MatchingSide
 from .matching_analysis import Discontinuity, DiscontinuityGroup
 from .melt_cache import MeltCache
 from .melt_common import FrameInfo, FrameSpan, FramesInfo
+from .ordered_matching import Candidate, Discovery, Pair, discover
 from .phash_cache import PhashCache
+from .regional_matching import RegionalMapping, RegionalSearch
 
 GlobalLinearDiscontinuityReport = matching_analysis.GlobalLinearDiscontinuityReport
 
 
 
 class MappingRelation(enum.Enum):
-    """Detected relation between matching video frames."""
+    """Timeline relation the matched content supports."""
 
-    GENERIC = "generic"
     # The two files are related by a single global linear frame map
     # ``rhs_frame ~= slope*lhs_frame + intercept`` (a constant frame offset is
     # the ``slope == 1`` special case).  The audio is placed with one global
@@ -37,6 +38,10 @@ class MappingRelation(enum.Enum):
     # speedup vs 24 fps.  The boundaries themselves come from the content-aware
     # walk, not from the fit.
     GLOBAL_LINEAR = "global_linear"
+    # The matched pairs do not support a relation melt can describe.  A
+    # failed global-linear certification is not evidence of variable playback
+    # speed or of any other relation; ``unresolved_reason`` says what failed.
+    UNRESOLVED = "unresolved"
 
 
 class GlobalLinearFit(NamedTuple):
@@ -75,10 +80,10 @@ class SegmentsMappingResult(NamedTuple):
     # temporary offsets never pay for extracting every frame they span.
     dump_content_discontinuities: Callable[[Sequence[Discontinuity]], str | None] | None = None
     timing_discontinuity_debug_path: str | None = None
-    # Gaps the time-domain detector finds in a GENERIC mapping; its
-    # ``max(2000 ms, 2%)`` tolerance is far coarser than the frame-based
-    # global-linear classification.
-    generic_content_discontinuities: tuple[Discontinuity, ...] = ()
+    # Why the matched pairs support no relation (``UNRESOLVED`` only).
+    unresolved_reason: str | None = None
+    discovery: Discovery = Discovery()
+    regional: RegionalMapping | None = None
 
     # Track alignment needs only the extent of each decoded timeline; the
     # per-frame caches above serve diagnostics.
@@ -89,6 +94,23 @@ class SegmentsMappingResult(NamedTuple):
     @property
     def rhs_frame_span(self) -> FrameSpan | None:
         return FrameSpan.of(self.rhs_all_frames)
+
+
+def _display_aspect(video_data: dict, streams: list[dict]) -> float | None:
+    """Return the displayed picture's width/height, sample aspect applied."""
+    width = video_data.get("width")
+    height = video_data.get("height")
+    if not width or not height:
+        return None
+    stream = next(
+        (stream for stream in streams if stream.get("index") == video_data.get("tid")),
+        {},
+    )
+    sample_aspect = 1.0
+    numerator, _, denominator = str(stream.get("sample_aspect_ratio", "")).partition(":")
+    if numerator.isdigit() and denominator.isdigit() and int(numerator) and int(denominator):
+        sample_aspect = int(numerator) / int(denominator)
+    return int(width) * sample_aspect / int(height)
 
 
 class PairMatcher:
@@ -119,29 +141,13 @@ class PairMatcher:
         self.interruption = interruption
         self.wd = os.path.join(wd, "pair_matcher")
         self.logger = logger
+        self.discovery = Discovery()
         self.cache = cache
         self.media_analysis = media_analysis_session
-        self.phash = PhashCache()
-        lhs_video_data, rhs_video_data = (
-            self._primary_video_data(path)
-            for path in (lhs_path, rhs_path)
-        )
         lhs_wd = os.path.join(self.wd, "lhs")
         rhs_wd = os.path.join(self.wd, "rhs")
-        self.lhs = MatchingSide.create(
-            lhs_path,
-            lhs_label,
-            generic_utils.fps_str_to_float(lhs_video_data["fps"]),
-            lhs_video_data.get("length"),
-            lhs_wd,
-        )
-        self.rhs = MatchingSide.create(
-            rhs_path,
-            rhs_label,
-            generic_utils.fps_str_to_float(rhs_video_data["fps"]),
-            rhs_video_data.get("length"),
-            rhs_wd,
-        )
+        self.lhs = self._matching_side(lhs_path, lhs_label, lhs_wd)
+        self.rhs = self._matching_side(rhs_path, rhs_label, rhs_wd)
         self.debug_wd = os.path.join(self.wd, "debug")
 
         for directory in (
@@ -159,6 +165,7 @@ class PairMatcher:
             self.lhs,
             self.rhs,
         )
+        self.phash = self.frame_comparison.phash
         self.boundary_search = BoundarySearch(
             self.logger,
             self.lhs,
@@ -166,11 +173,19 @@ class PairMatcher:
             self.frame_comparison,
         )
 
-    def _primary_video_data(self, path: str) -> dict:
+    def _matching_side(self, path: str, label: str, working_dir: str) -> MatchingSide:
         probe = self.media_analysis.probe(path)
         if probe.error is not None:
             raise RuntimeError(probe.error)
-        return probe.normalized_data["video"][0]
+        video_data = probe.primary_video_track or probe.normalized_data["video"][0]
+        return MatchingSide.create(
+            path,
+            label,
+            generic_utils.fps_str_to_float(video_data["fps"]),
+            video_data.get("length"),
+            working_dir,
+            display_aspect=_display_aspect(video_data, probe.data.get("streams", [])),
+        )
 
     def _analysis_result_for(
         self,
@@ -218,8 +233,8 @@ class PairMatcher:
 
         timestamps = list(media_analysis.identity_timestamps(duration, self.lhs.fps))
         self._probe_frames()
-        lhs_timestamps = [self._nearest_frame_timestamp(self.lhs.all_frames, timestamp) for timestamp in timestamps]
-        rhs_timestamps = [self._nearest_frame_timestamp(self.rhs.all_frames, timestamp) for timestamp in timestamps]
+        lhs_timestamps = [self._nearest_frame_timestamp(self.lhs.all_frames, min(self.lhs.all_frames) + timestamp) for timestamp in timestamps]
+        rhs_timestamps = [self._nearest_frame_timestamp(self.rhs.all_frames, min(self.rhs.all_frames) + timestamp) for timestamp in timestamps]
         identity_wd = os.path.join(self.debug_wd, "identity")
         lhs_frames = self._extract_identity_samples(self.lhs, lhs_timestamps, os.path.join(identity_wd, "lhs"))
         rhs_frames = self._extract_identity_samples(self.rhs, rhs_timestamps, os.path.join(identity_wd, "rhs"))
@@ -247,7 +262,7 @@ class PairMatcher:
             side.path,
             identity_wd,
             frame_ranges,
-            sample_frames,
+            side.all_frames,
             f"Identity samples: {side.label}",
         )
         if any(info.get("path") is None for info in sample_frames.values()):
@@ -258,6 +273,7 @@ class PairMatcher:
         return self.frame_comparison.normalize_frames(
             sample_frames,
             normalized_wd,
+            display_aspect=side.display_aspect,
             desc=f"Normalizing identity samples: {side.label}",
         )
 
@@ -303,12 +319,12 @@ class PairMatcher:
         lhs_frames = self._normalize_scan_samples(
             lhs_samples,
             os.path.join(identity_wd, "lhs"),
-            self.lhs.label,
+            self.lhs,
         )
         rhs_frames = self._normalize_scan_samples(
             rhs_samples,
             os.path.join(identity_wd, "rhs"),
-            self.rhs.label,
+            self.rhs,
         )
 
         return self._identity_samples_match([
@@ -324,7 +340,7 @@ class PairMatcher:
         self,
         samples: tuple[media_analysis.VideoSample, ...],
         output_dir: str,
-        label: str,
+        side: MatchingSide,
     ) -> FramesInfo:
         os.makedirs(output_dir, exist_ok=True)
         frames: FramesInfo = {
@@ -337,7 +353,8 @@ class PairMatcher:
         return self.frame_comparison.normalize_frames(
             frames,
             output_dir,
-            desc=f"Normalizing identity samples: {label}",
+            display_aspect=side.display_aspect,
+            desc=f"Normalizing identity samples: {side.label}",
         )
 
     def _identity_samples_match(
@@ -375,7 +392,7 @@ class PairMatcher:
             rhs_analysis,
         )
         self._probe_frames(lhs_analysis, rhs_analysis)
-        lhs_scene_ranges, rhs_scene_ranges = self._extract_scene_frames(lhs_scene_changes, rhs_scene_changes)
+        self._extract_scene_frames(lhs_scene_changes, rhs_scene_changes)
         lhs_key_frames, rhs_key_frames = self._normalize_extracted(
             lhs_scene_changes, rhs_scene_changes,
         )
@@ -394,36 +411,48 @@ class PairMatcher:
         # understood without enabling --verbose.
         self._log_relation_diagnostics(matching_pairs)
 
-        matching_pairs, global_linear_fit, timing_discontinuities, content_discontinuities = (
+        matching_pairs, fit, timing_discontinuities, content_discontinuities = (
             self._certify_global_linear(
                 matching_pairs, lhs_scene_changes, rhs_scene_changes,
             )
         )
+        global_linear_fit = fit if isinstance(fit, GlobalLinearFit) else None
+        unresolved_reason = fit if isinstance(fit, str) else None
+
+        search = RegionalSearch(self.frame_comparison, lhs_analysis.timeline, rhs_analysis.timeline)
+        regional = search.analyze(
+            matching_pairs, self.discovery, content_discontinuities, timing_discontinuities,
+            certified=global_linear_fit is not None,
+        )
+        if regional.local_edits:
+            global_linear_fit = None
+            unresolved_reason = unresolved_reason or "local sequence evidence of an internal edit"
 
         relation = (
             MappingRelation.GLOBAL_LINEAR
             if global_linear_fit is not None
-            else MappingRelation.GENERIC
+            else MappingRelation.UNRESOLVED
         )
         timing_discontinuity_debug_path: str | None = None
-        generic_content_discontinuities: tuple[Discontinuity, ...] = ()
         if timing_discontinuities:
             timing_discontinuity_debug_path = self._report_timing_discontinuities(
                 matching_pairs, timing_discontinuities, relation, debug,
             )
-        elif not self._has_content_gap(content_discontinuities):
-            matching_pairs = self._extend_boundaries(
+        elif global_linear_fit is not None and not self._has_content_gap(content_discontinuities):
+            # The certified pairs' observed span predicts shared content
+            # toward each video edge; an extension is kept only where the
+            # predicted pair is content-verified (same frame, or both
+            # low-entropy black).  A genuinely different intro/outro fails
+            # verification and the boundary stays at the outermost real match.
+            matching_pairs = self.boundary_search.extrapolate_and_verify_global_linear(
                 matching_pairs,
-                global_linear_fit,
-                lhs_scene_ranges,
-                rhs_scene_ranges,
-                debug,
             )
+            regional = search.with_boundaries(regional, matching_pairs, self.boundary_search.support)
+            debug.dump_matches(matching_pairs, "after verified global-linear extrapolation")
+        if unresolved_reason is not None:
+            self.logger.info("Mapping relation unresolved: %s", unresolved_reason)
+        else:
             self.logger.info("Mapping relation chosen: %s", relation.value)
-            if relation is MappingRelation.GENERIC:
-                generic_content_discontinuities = tuple(
-                    matching_analysis.find_content_discontinuities(matching_pairs)
-                )
 
         return SegmentsMappingResult(
             mapping=matching_pairs,
@@ -441,7 +470,9 @@ class PairMatcher:
                 else None
             ),
             timing_discontinuity_debug_path=timing_discontinuity_debug_path,
-            generic_content_discontinuities=generic_content_discontinuities,
+            unresolved_reason=unresolved_reason,
+            discovery=self.discovery,
+            regional=regional,
         )
 
     def _log_relation_diagnostics(self, matching_pairs: list[tuple[int, int]]) -> None:
@@ -466,9 +497,6 @@ class PairMatcher:
         """Phase 1: Detect scene changes in both files."""
         lhs_scene_changes = self._detect_scenes_for(lhs_analysis, self.lhs.label)
         rhs_scene_changes = self._detect_scenes_for(rhs_analysis, self.rhs.label)
-
-        if len(lhs_scene_changes) == 0 or len(rhs_scene_changes) == 0:
-            raise RuntimeError("Not enough scene changes detected")
 
         return lhs_scene_changes, rhs_scene_changes
 
@@ -514,19 +542,13 @@ class PairMatcher:
             label,
             len(analysis.frames),
         )
-        return {
-            timestamp: FrameInfo(
-                frame_id=int(info["frame_id"]),
-                path=info["path"],
-            )
-            for timestamp, info in analysis.frames_copy().items()
-        }
+        return cast(FramesInfo, analysis.frames_copy())
 
     def _extract_scene_frames(
         self,
         lhs_scene_changes: list[int],
         rhs_scene_changes: list[int],
-    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    ) -> None:
         """Phase 3: Extract frames around scene changes and log key frames."""
         scene_margin = 5
         lhs_scene_ranges = self._compute_frame_ranges(lhs_scene_changes, self.lhs.all_frames, margin=scene_margin)
@@ -536,8 +558,9 @@ class PairMatcher:
             (self.lhs, lhs_scene_changes, lhs_scene_ranges),
             (self.rhs, rhs_scene_changes, rhs_scene_ranges),
         )
-        for side, _, scene_ranges in sides:
-            self._extract_scene_frames_for(side, scene_ranges)
+        for side, changes, scene_ranges in sides:
+            if changes:
+                self._extract_scene_frames_for(side, scene_ranges)
         for side, scene_changes, _ in sides:
             self.logger.debug(
                 "%s key frames: %s",
@@ -548,8 +571,6 @@ class PairMatcher:
                     if timestamp in side.all_frames
                 ),
             )
-
-        return lhs_scene_ranges, rhs_scene_ranges
 
     def _extract_scene_frames_for(
         self,
@@ -638,6 +659,7 @@ class PairMatcher:
                 side.normalized_frames.update(self.frame_comparison.normalize_frames(
                     missing,
                     side.normalized_dir,
+                    display_aspect=side.display_aspect,
                     desc=f"Normalizing scene samples: {side.label}",
                 ))
 
@@ -660,7 +682,7 @@ class PairMatcher:
     ) -> list[tuple[int, int]]:
         """Match the initially selected scene frames."""
         self.logger.info("Matching scene samples")
-        matching_pairs = self._make_pairs(lhs_key_frames, rhs_key_frames)
+        matching_pairs = self._make_pairs(lhs_key_frames, rhs_key_frames, initial=True)
         matching_pairs = sorted(set(matching_pairs))
         if not matching_pairs:
             raise RuntimeError("No matching pairs found between the two files")
@@ -677,13 +699,111 @@ class PairMatcher:
                 ))
         return matching_pairs
 
-    def _make_pairs(self, lhs: FramesInfo, rhs: FramesInfo) -> list[tuple[int, int]]:
-        # Pipeline
-        lhs_all = self.lhs.normalized_frames
-        rhs_all = self.rhs.normalized_frames
+    def _make_pairs(self, lhs: FramesInfo, rhs: FramesInfo, *, initial: bool = False) -> list[tuple[int, int]]:
         lhs = frame_comparison.filter_low_detail(lhs)
         rhs = frame_comparison.filter_low_detail(rhs)
+        left = sample_retrieval.distinct_samples(lhs, self.phash)
+        right = sample_retrieval.distinct_samples(rhs, self.phash)
+        candidates = sample_retrieval.hash_candidates(left, right, self.phash)
+        if not initial:
+            return self._precision_pairs(lhs, rhs, self._build_initial_candidates(candidates))
+        self.frame_comparison.verify_geometry = False
 
+        # Discover before fitting any line. Where multiple good matches
+        # compete for one scene, prefer the supported sequence over a
+        # locally better hash. Keep the existing five-frame adjustment for
+        # well-supported single runs.
+        strong = [c for c in candidates if c.distance <= frame_comparison.MIN_PHASH_CUTOFF]
+        # Include the nearest proposal even on degraded shots. Its distance
+        # can trigger geometric verification but never certify a run.
+        nearest: dict[int, Candidate] = {}
+        for candidate in candidates:
+            nearest.setdefault(candidate.left, candidate)
+        ordered = discover(list(set(strong).union(nearest.values())))
+        competing = len(strong) > len({c.left for c in strong}) or len(strong) > len({c.right for c in strong})
+        checked: dict[tuple[int, int], int | None] = {}
+        if len(ordered.runs) > 1 or ordered.alternative or competing:
+            verified = sample_retrieval.verify_samples(left, right, candidates, checked, self.logger)
+            if len(verified.pairs) >= 4 or verified.alternative and len(verified.pairs) >= 2:
+                # A global hash outlier filter can discard a true but degraded
+                # copy even after the sequence resolves a repeated scene.
+                self.discovery = verified
+                return verified.pairs
+
+        precise = self._precision_pairs(lhs, rhs, self._build_initial_candidates(candidates))
+        self.discovery = Discovery((tuple(precise),)) if precise else Discovery()
+        if len(precise) < 4:
+            sampled = self._sample_long_shots(lhs, rhs, checked)
+            if len(sampled.runs) > 1 or sampled.alternative:
+                self.discovery = sampled
+                return sampled.pairs
+            if len(sampled.pairs) >= 6:
+                self.frame_comparison.verify_geometry = True
+                self.discovery = sampled
+                return self._refine_sampled_pairs(sampled.pairs, checked)
+        return precise
+
+    def _sample_long_shots(
+        self, lhs: FramesInfo, rhs: FramesInfo, checked: dict[tuple[int, int], int | None],
+    ) -> Discovery:
+        # Bisect the sampled intervals at most once. The shared scan
+        # supplies presentation coordinates, never inferred matches.
+        grids = [sorted(side.all_frames) for side in (self.lhs, self.rhs)]
+        stamps = [set(lhs), set(rhs)]
+        result = Discovery()
+        for divisions in (8, 16):
+            self.interruption.check_for_stop()
+            previous = sum(map(len, stamps))
+            for side, keys, selected in zip((self.lhs, self.rhs), grids, stamps):
+                if keys:
+                    selected.update(keys[round(i * (len(keys) - 1) / divisions)] for i in range(divisions + 1))
+                    self.frame_comparison.prefetch(side, sorted(selected))
+            if sum(map(len, stamps)) == previous:
+                continue
+            a, b = self._normalize_extracted(sorted(stamps[0]), sorted(stamps[1]))
+            left = sample_retrieval.distinct_samples(a, self.phash)
+            right = sample_retrieval.distinct_samples(b, self.phash)
+            candidates = sample_retrieval.hash_candidates(left, right, self.phash)
+            result = sample_retrieval.verify_samples(left, right, candidates, checked, self.logger)
+            if len(result.pairs) >= 6:
+                break
+        return result
+
+    def _refine_sampled_pairs(self, pairs: list[Pair], checked: dict[Pair, int | None]) -> list[Pair]:
+        options = sample_retrieval.adjacent_candidates(
+            pairs, sorted(self.lhs.all_frames), sorted(self.rhs.all_frames), checked,
+        )
+        if not options:
+            return pairs
+        candidates = {pair for choices, _ in options.values() for pair in choices}
+        left = sorted({l for l, _ in candidates})
+        right = sorted({r for _, r in candidates})
+        self.frame_comparison.prefetch(self.lhs, left)
+        self.frame_comparison.prefetch(self.rhs, right)
+        lhs, rhs = self._normalize_extracted(left, right)
+        sample_retrieval.verify_pairs(
+            {t: frame_comparison.extracted_path(info) for t, info in lhs.items()},
+            {t: frame_comparison.extracted_path(info) for t, info in rhs.items()},
+            candidates, checked,
+        )
+        replacements = {}
+        for original, (choices, limit) in options.items():
+            supported = [
+                (score, pair) for pair in choices
+                if (score := checked[pair]) is not None and score <= limit
+            ]
+            if supported:
+                replacements[original] = min(supported)[1]
+        refined = [replacements.get(pair, pair) for pair in pairs]
+        if any(a >= c or b >= d for (a, b), (c, d) in zip(refined, refined[1:])):
+            return pairs
+        return refined
+
+    def _precision_pairs(
+        self, lhs: FramesInfo, rhs: FramesInfo, initial: list[tuple[int, int]],
+    ) -> list[tuple[int, int]]:
+        lhs_all = self.lhs.normalized_frames
+        rhs_all = self.rhs.normalized_frames
         if not lhs or not rhs:
             return []
 
@@ -694,7 +814,6 @@ class PairMatcher:
             lhs_all,
             rhs_all,
         )
-        initial = self._build_initial_candidates(lhs, rhs)
         log_pairs("Initial candidates:        ", initial)
 
         stable = self._reject_outliers(initial)
@@ -748,35 +867,19 @@ class PairMatcher:
 
         return consistent
 
-    def _build_initial_candidates(self, lhs: FramesInfo, rhs: FramesInfo) -> list[tuple[int, int]]:
-        all_matches = self._build_matches(lhs, rhs)
-
+    @staticmethod
+    def _build_initial_candidates(candidates: list[Candidate]) -> list[tuple[int, int]]:
         used_lhs = set()
         used_rhs = set()
         pairs = []
 
-        for distance, lhs_ts, rhs_ts in all_matches:
+        for lhs_ts, rhs_ts, _ in sorted(candidates, key=lambda c: c.distance):
             if lhs_ts not in used_lhs and rhs_ts not in used_rhs:
                 pairs.append((lhs_ts, rhs_ts))
                 used_lhs.add(lhs_ts)
                 used_rhs.add(rhs_ts)
 
         return sorted(pairs)
-
-    def _build_matches(self, lhs: FramesInfo, rhs: FramesInfo) -> list[tuple[int, int, int]]:
-        lhs_items = list(lhs.items())
-        rhs_items = list(rhs.items())
-
-        all_matches = []
-        for lhs_ts, lhs_info in lhs_items:
-            lhs_hash = self.phash.get(frame_comparison.extracted_path(lhs_info))
-            for rhs_ts, rhs_info in rhs_items:
-                rhs_hash = self.phash.get(frame_comparison.extracted_path(rhs_info))
-                distance = abs(lhs_hash - rhs_hash)
-                all_matches.append((distance, lhs_ts, rhs_ts))
-
-        all_matches.sort()
-        return all_matches
 
     def _best_phash_match(
         self,
@@ -877,17 +980,10 @@ class PairMatcher:
         # At least one available match before the current pair is required.
         # Sparse or irregular PTS can leave one side with only one or two
         # earlier frames even though the other side has the full three.
-        lhs_frames = {l: lhs_pool[l] for l in lhs_three}
-        rhs_frames = {r: rhs_pool[r] for r in rhs_three}
-        matches = self._build_matches(lhs_frames, rhs_frames)
-
-        if len(matches) > 0:
-            best_match = matches[0][0]
-
-            if best_match <= cutoff:
-                return True
-
-        return False
+        return any(
+            frame_comparison.phash_distance(self.phash, lhs_pool[l], rhs_pool[r]) <= cutoff
+            for l in lhs_three for r in rhs_three
+        )
 
     def _three_before(self, timestamps: list[int], target: int) -> list[int]:
         timestamps = sorted(timestamps)
@@ -969,8 +1065,16 @@ class PairMatcher:
         existing gap detector nominates candidates; sequence verification must
         support the neighbours' line and contradict the candidate on both sides.
         Without that evidence the pair, and its suspicious gaps, survive.
+        Matches reversing the order of another match are disproved by that
+        order alone and are dropped first.
         """
-        result = sorted(pairs)
+        result, crossing = matching_analysis.drop_crossing_pairs(pairs)
+        for lhs_ts, rhs_ts in crossing:
+            self.logger.warning(
+                "Dropping order-reversing pair %s ↔ %s",
+                generic_utils.ms_to_time(lhs_ts),
+                generic_utils.ms_to_time(rhs_ts),
+            )
         while True:
             if frame_slope is not None:
                 gaps = matching_analysis.find_global_linear_content_discontinuities(
@@ -1021,7 +1125,7 @@ class PairMatcher:
         Unavailable or low-entropy images supply no evidence for that comparison;
         a rich replacement mismatch vetoes removal. Repeated/static content that
         also supports the original remains ambiguous. Comparisons reuse the
-        normalized, shared-crop space and calibrated cutoff, extracting only
+        normalized comparison space and calibrated cutoff, extracting only
         the next small batch until there is enough evidence or the bound is hit.
         """
         if not self.lhs.all_frames or not self.rhs.all_frames:
@@ -1045,7 +1149,7 @@ class PairMatcher:
             minimum_cutoff=frame_comparison.MIN_PHASH_CUTOFF,
         )
         # These samples interpolate between neighbours. The boundary-gap
-        # allowance for extrapolated crops/predictions can accept distinct
+        # allowance for extrapolated predictions can accept distinct
         # pictures here, hiding the evidence against a false anchor. Use the
         # local calibration (with the ordinary comparison floor) for both
         # replacement support and contradiction, retaining mismatch vetoes.
@@ -1124,7 +1228,7 @@ class PairMatcher:
         rhs_scene_changes: list[int],
     ) -> tuple[
         list[tuple[int, int]],
-        GlobalLinearFit | None,
+        GlobalLinearFit | str,
         tuple[Discontinuity, ...],
         tuple[Discontinuity, ...],
     ]:
@@ -1137,15 +1241,18 @@ class PairMatcher:
         must certify the relation again before it can determine boundary
         prediction or the audio strategy.
 
-        Returns the final pairs, the certified fit (``None`` for the generic
-        path), the timing discontinuities and the content discontinuities
-        local scene evidence could not resolve.
+        Returns the final pairs, the certified fit (or why the final pairs do
+        not support one), the timing discontinuities and the content
+        discontinuities local scene evidence could not resolve.
         """
-        fit = self.detect_global_linear(
-            matching_pairs, self.lhs.all_frames, self.rhs.all_frames,
-        )
-        if fit is None:
-            return matching_pairs, None, (), ()
+        if self.discovery.alternative:
+            return matching_pairs, "ambiguous ordered image sequences", (), ()
+        if len(self.discovery.runs) > 1:
+            return matching_pairs, "multiple ordered runs require separate verification", (), ()
+
+        fit = self._fit_global_linear(matching_pairs)
+        if not isinstance(fit, GlobalLinearFit):
+            return matching_pairs, fit, (), ()
 
         initial_frame_slope = fit.slope
         report = self._classify_discontinuities(matching_pairs, initial_frame_slope)
@@ -1156,12 +1263,10 @@ class PairMatcher:
             )
             if cleaned_pairs != matching_pairs:
                 matching_pairs = cleaned_pairs
-                fit = self.detect_global_linear(
-                    matching_pairs, self.lhs.all_frames, self.rhs.all_frames,
-                )
+                fit = self._fit_global_linear(matching_pairs)
                 report = self._classify_discontinuities(
                     matching_pairs,
-                    fit.slope if fit is not None else initial_frame_slope,
+                    fit.slope if isinstance(fit, GlobalLinearFit) else initial_frame_slope,
                 )
 
         if report.content:
@@ -1169,9 +1274,12 @@ class PairMatcher:
                 matching_pairs,
                 lhs_scene_changes,
                 rhs_scene_changes,
-                frame_slope=fit.slope if fit is not None else initial_frame_slope,
+                frame_slope=fit.slope if isinstance(fit, GlobalLinearFit) else initial_frame_slope,
             )
         return matching_pairs, fit, tuple(report.timing), tuple(report.content)
+
+    def _fit_global_linear(self, matching_pairs: list[tuple[int, int]]) -> GlobalLinearFit | str:
+        return self.fit_global_linear(matching_pairs, self.lhs.all_frames, self.rhs.all_frames)
 
     def detect_global_linear(
         self,
@@ -1179,7 +1287,19 @@ class PairMatcher:
         lhs_all_frames: FramesInfo,
         rhs_all_frames: FramesInfo,
     ) -> GlobalLinearFit | None:
+        """Return :meth:`fit_global_linear`'s fit, or ``None`` without one."""
+        fit = self.fit_global_linear(matching_pairs, lhs_all_frames, rhs_all_frames)
+        return fit if isinstance(fit, GlobalLinearFit) else None
+
+    def fit_global_linear(
+        self,
+        matching_pairs: list[tuple[int, int]],
+        lhs_all_frames: FramesInfo,
+        rhs_all_frames: FramesInfo,
+    ) -> GlobalLinearFit | str:
         """Detect a single global linear frame relationship over the matched pairs.
+
+        Returns the fit, or a description of why the pairs do not support it.
 
         Both files are assumed related by ``rhs_frame ~= slope*lhs_frame +
         intercept`` in presentation-timeline frame coordinates.  Unlike decode
@@ -1197,19 +1317,19 @@ class PairMatcher:
 
         This method only *detects* the relation and returns the fit; it does
         **not** decide the first/last common pair.  The boundaries are found by
-        the content/entropy-aware boundary walk (shared with the GENERIC path),
-        which uses the certified pairs' full observed timestamp correspondence as its predictor
-        and stops at genuine divergence. Blindly
+        the content-verified boundary walk, which uses the certified pairs'
+        full observed timestamp correspondence as its predictor and stops at
+        genuine divergence.  Blindly
         extrapolating the line to the video edges would pair unrelated content
         across divergent intros/outros and is non-deterministic across ffmpeg
         builds, so it is deliberately avoided.
         """
         if len(matching_pairs) < 2:
-            return None
+            return f"only {len(matching_pairs)} matched pair(s)"
 
         try:
-            lhs_frame_ids_by_timestamp = matching_analysis.timeline_frame_ids(lhs_all_frames, self.lhs.fps)
-            rhs_frame_ids_by_timestamp = matching_analysis.timeline_frame_ids(rhs_all_frames, self.rhs.fps)
+            lhs_frame_ids_by_timestamp = video_timeline.presentation_coordinates(lhs_all_frames, self.lhs.fps)
+            rhs_frame_ids_by_timestamp = video_timeline.presentation_coordinates(rhs_all_frames, self.rhs.fps)
             lhs_frame_ids = np.array(
                 [lhs_frame_ids_by_timestamp[l] for l, _ in matching_pairs], dtype=float
             )
@@ -1217,7 +1337,7 @@ class PairMatcher:
                 [rhs_frame_ids_by_timestamp[r] for _, r in matching_pairs], dtype=float
             )
         except KeyError:
-            return None
+            return "a matched pair lies outside the decoded frame timeline"
 
         fit = matching_analysis.fit_constant_offset(
             lhs_frame_ids,
@@ -1231,7 +1351,7 @@ class PairMatcher:
         )
         is_constant_offset = fit is not None
         if fit is None:
-            fit = matching_analysis.fit_linear_drift(
+            drift = matching_analysis.fit_linear_drift(
                 lhs_frame_ids,
                 rhs_frame_ids,
                 lhs_fps=self.lhs.fps,
@@ -1241,10 +1361,11 @@ class PairMatcher:
                 max_p95_residual_frames=self._MAX_P95_RESIDUAL_FRAMES,
                 max_outlier_ratio=self._MAX_OUTLIER_RATIO,
                 min_span_frames=self._MIN_GLOBAL_LINEAR_SPAN_FRAMES,
-                logger=self.logger,
             )
-        if fit is None:
-            return None
+            if isinstance(drift, str):
+                self.logger.debug("No global linear relation: %s", drift)
+                return drift
+            fit = drift
         slope, intercept = fit
 
         time_scale = slope * self.lhs.fps / self.rhs.fps
@@ -1283,7 +1404,7 @@ class PairMatcher:
         frame_slope: float,
     ) -> tuple[
         list[tuple[int, int]],
-        GlobalLinearFit | None,
+        GlobalLinearFit | str,
         matching_analysis.GlobalLinearDiscontinuityReport,
     ]:
         """Resolve suspected content discontinuities with local scene evidence."""
@@ -1296,24 +1417,23 @@ class PairMatcher:
             refined_pairs,
             frame_slope=frame_slope,
         )
-        refined_fit = self.detect_global_linear(
-            refined_pairs, self.lhs.all_frames, self.rhs.all_frames,
-        )
+        refined_fit = self._fit_global_linear(refined_pairs)
         report = self._classify_discontinuities(
             refined_pairs,
-            refined_fit.slope if refined_fit is not None else frame_slope,
+            refined_fit.slope if isinstance(refined_fit, GlobalLinearFit) else frame_slope,
         )
 
         if not report.content and not report.timing:
-            if refined_fit is not None:
+            if isinstance(refined_fit, GlobalLinearFit):
                 self.logger.info(
                     "Local scene refinement resolved all suspected content discontinuities."
                 )
             else:
                 self.logger.info(
                     "Local scene refinement found no confirmed content discontinuity, "
-                    "but the final observations do not support one global linear relation; "
-                    "using the generic mapping path."
+                    "but the final observations do not support one global linear "
+                    "relation: %s.",
+                    refined_fit,
                 )
         return refined_pairs, refined_fit, report
 
@@ -1514,7 +1634,7 @@ class PairMatcher:
         """
         return any(
             matching_analysis.temporary_frame_offset_excursion(
-                group, self.lhs.all_frames, self.rhs.all_frames,
+                group, self.lhs.all_frames, self.rhs.all_frames, rhs_fps=self.rhs.fps,
             ) is None
             for group in matching_analysis.group_content_discontinuities(
                 list(content_discontinuities)
@@ -1604,112 +1724,3 @@ class PairMatcher:
             "the candidate %s frame relation is unsafe for audio execution.", relation.value,
         )
         return debug_path
-
-    def _extend_boundaries(
-        self,
-        matching_pairs: list[tuple[int, int]],
-        global_linear_fit: GlobalLinearFit | None,
-        lhs_scene_ranges: list[tuple[int, int]],
-        rhs_scene_ranges: list[tuple[int, int]],
-        debug: DebugRoutines,
-    ) -> list[tuple[int, int]]:
-        """Move the mapping's first and last pairs toward the video edges."""
-        if global_linear_fit is not None:
-            # Use the certified pairs' observed span to predict shared content,
-            # extend each boundary toward the video edge, and keep the
-            # extension only where the predicted pair is content-verified (same
-            # frame, or both low-entropy black).  A genuinely different intro/outro
-            # fails verification and the boundary stays at the outermost real
-            # match — the line is never blindly projected across divergent
-            # content. No later timestamp edge-snap may bypass verification.
-            matching_pairs = self.boundary_search.extrapolate_and_verify_global_linear(
-                matching_pairs,
-            )
-            debug.dump_matches(matching_pairs, "after verified global-linear extrapolation")
-            return matching_pairs
-
-        # No global relation — fall back to the content/entropy-aware
-        # iterative boundary search.
-        matching_pairs = self._extract_and_refine_boundaries(
-            matching_pairs, lhs_scene_ranges, rhs_scene_ranges, debug,
-        )
-        # The refined pairs can reveal a linear relation the sparse
-        # initial matching could not certify.  A mapping that now passes
-        # the full global-linear detection earns the same verified
-        # boundary extension as a detected global-linear one: the fitted
-        # line predicts the edge pairs, and every extension is
-        # content-verified before being kept.  This must run before the
-        # edge snap: snapped pairs are artificial timestamps with no
-        # normalized frames behind them, while the fit and the
-        # verification may only ever see real matched pairs.
-        generic_fit = self.detect_global_linear(
-            matching_pairs, self.lhs.all_frames, self.rhs.all_frames,
-        )
-        if generic_fit is not None:
-            matching_pairs = self.boundary_search.extrapolate_and_verify_global_linear(
-                matching_pairs,
-            )
-            debug.dump_matches(matching_pairs, "after verified linear extrapolation")
-        return self.boundary_search.snap_to_edges(matching_pairs)
-
-    def _extract_and_refine_boundaries(
-        self,
-        matching_pairs: list[tuple[int, int]],
-        lhs_scene_ranges: list[tuple[int, int]],
-        rhs_scene_ranges: list[tuple[int, int]],
-        debug: DebugRoutines,
-    ) -> list[tuple[int, int]]:
-        """Phase 6: Extract remaining frames and refine boundary pairs."""
-        self.logger.info("Refining shared-content boundaries")
-
-        sides = (self.lhs, self.rhs)
-        lhs_boundary_ranges, rhs_boundary_ranges = (
-            self._complement_ranges(
-                scene_ranges,
-                max(int(info["frame_id"]) for info in side.all_frames.values()),
-            )
-            for side, scene_ranges in zip(sides, (lhs_scene_ranges, rhs_scene_ranges))
-        )
-        self.logger.info(
-            "Extracting boundary frames: %d for %s, %d for %s",
-            sum(e - s + 1 for s, e in lhs_boundary_ranges), self.lhs.label,
-            sum(e - s + 1 for s, e in rhs_boundary_ranges), self.rhs.label,
-        )
-
-        for side, boundary_ranges in zip(sides, (lhs_boundary_ranges, rhs_boundary_ranges)):
-            self.frame_comparison.extract_frames(
-                side.path, side.boundary_dir, boundary_ranges, side.all_frames,
-                f"Extracting boundary samples: {side.label}",
-            )
-
-        # Normalize the newly extracted boundary frames and merge.
-        for side in sides:
-            new_frames = {
-                timestamp: info
-                for timestamp, info in side.all_frames.items()
-                if info.get("path") is not None
-                and timestamp not in side.normalized_frames
-            }
-            if new_frames:
-                side.normalized_frames.update(self.frame_comparison.normalize_frames(
-                    new_frames, side.normalized_dir, prefix="b_",
-                    desc=f"Normalizing boundary samples: {side.label}",
-                ))
-
-        return self.boundary_search.refine_generic_boundaries(matching_pairs, debug)
-
-    @staticmethod
-    def _complement_ranges(
-        scene_ranges: list[tuple[int, int]], max_frame: int,
-    ) -> list[tuple[int, int]]:
-        """Return frame ranges NOT covered by *scene_ranges*."""
-        merged = sorted(scene_ranges)
-        gaps: list[tuple[int, int]] = []
-        cursor = 0
-        for start, end in merged:
-            if cursor < start:
-                gaps.append((cursor, start - 1))
-            cursor = max(cursor, end + 1)
-        if cursor <= max_frame:
-            gaps.append((cursor, max_frame))
-        return gaps

@@ -11,6 +11,7 @@ from parameterized import parameterized
 
 from common import add_to_test_dir
 
+from melt.benchmark_matching import edge_control, film_baseline
 from melt.helpers import MeltTestBase
 from twotone.tools.melt import mapping_validation, matching_analysis
 from twotone.tools.melt.pair_matcher import MappingRelation, PairMatcher
@@ -31,6 +32,64 @@ def _validate(result) -> None:
 
 class DiscontinuityContentTest(unittest.TestCase):
     """Same anchor residuals, different actual content around the suspect pair."""
+
+    def test_refine_both_outer_edges_between_walk_samples(self):
+        rng = np.random.default_rng(42)
+        frames = [cv.resize(rng.integers(0, 256, (45, 80), dtype=np.uint8),
+                            (320, 180), interpolation=cv.INTER_NEAREST) for _ in range(200)]
+        matcher = self._make_content_matcher(frames[:150], frames[150:167] + frames[17:131] + frames[167:186])
+        anchors = [i * 40 for i in (38, 63, 88, 113)]
+        with patch.object(matcher, "_detect_scenes", return_value=(anchors, anchors)), \
+             patch.object(matcher, "_make_pairs", return_value=list(zip(anchors, anchors))):
+            result = matcher.create_segments_mapping()
+        self.assertEqual(result.mapping[0], (680, 680))
+        self.assertEqual(result.mapping[-1], (5200, 5200))
+        region, = result.regional.regions
+        self.assertEqual(region.start.at_ms, (680, 680))
+        self.assertEqual(region.end.at_ms, (5240, 5240))
+        self.assertEqual(region.observations, tuple(zip(anchors, anchors)))
+
+    @parameterized.expand(["lhs_only", "rhs_only", "replaced", "opposing", "static", "black"])
+    def test_localize_edits_between_sparse_anchors(self, case):
+        rng = np.random.default_rng(42)
+        frames = [cv.resize(rng.integers(0, 256, (45, 80), dtype=np.uint8),
+                            (320, 180), interpolation=cv.INTER_NEAREST) for _ in range(152)]
+        lhs = frames[:150]
+        if case in ("static", "black"):
+            still = frames[0] if case == "static" else np.zeros_like(frames[0])
+            lhs[8:24] = [still] * 16
+        rhs = lhs[:15] + lhs[16:]
+        expected = [("lhs_only", (600, 600), (640, 600))]
+        if case == "rhs_only":
+            lhs, rhs = rhs, lhs
+            expected = [("rhs_only", (600, 600), (600, 640))]
+        elif case == "replaced":
+            rhs = lhs[:135] + frames[150:] + lhs[137:]
+            expected = [("replaced", (5400, 5400), (5480, 5480))]
+        elif case == "opposing":
+            rhs.insert(22, frames[150])
+            expected.append(("rhs_only", (920, 880), (920, 920)))
+        pairs = [(0, 0)] + [((i + len(lhs) - 150) * 40, (i + len(rhs) - 150) * 40)
+                            for i in (30, 60, 90, 120, 149)]
+        pm = self._make_content_matcher(lhs, rhs)
+        with patch.object(pm, "_detect_scenes", return_value=tuple(map(list, zip(*pairs)))), \
+             patch.object(pm, "_make_pairs", return_value=pairs):
+            result = pm.create_segments_mapping()
+        self.assertEqual(result.relation, MappingRelation.UNRESOLVED)
+        with self.assertRaises(RuntimeError):
+            _validate(result)
+        evidence = result.regional
+        self.assertLessEqual(sum(map(len, evidence.inspected)), 512)
+        if case in ("static", "black"):
+            self.assertEqual([gap.kind for gap in evidence.gaps], ["unresolved"])
+            self.assertEqual(evidence.regions[0].end.status, "unresolved")
+        else:
+            self.assertEqual([(g.kind, g.start_ms, g.end_ms) for g in evidence.gaps], expected)
+            self.assertEqual(evidence.clock.tempo, 1)
+            for a, b, gap in zip(evidence.regions, evidence.regions[1:], evidence.gaps):
+                self.assertEqual(a.end.at_ms, gap.start_ms)
+                self.assertEqual(b.start.at_ms, gap.end_ms)
+                self.assertEqual((a.end.status, b.start.status), ("observed", "observed"))
 
     @parameterized.expand([
         (case, reverse)
@@ -180,14 +239,14 @@ class DiscontinuityContentTest(unittest.TestCase):
         # the interval, but must never erase verified common content at its edge.
         make_pairs = pm._make_pairs
 
-        def seed_initial_pairs(*args):
-            if matching.call_count == 1:
+        def seed_initial_pairs(*args, initial=False):
+            if initial:
                 return pairs
             else:
                 return make_pairs(*args)
 
         with patch.object(pm, '_detect_scenes', return_value=([l for l, _ in pairs], [r for _, r in pairs])), \
-             patch.object(pm, '_make_pairs', side_effect=seed_initial_pairs) as matching, \
+             patch.object(pm, '_make_pairs', side_effect=seed_initial_pairs), \
              patch('twotone.tools.melt.pair_matcher.DebugRoutines'):
             result = pm.create_segments_mapping()
         self.assertTrue(result.content_discontinuities)
@@ -218,6 +277,19 @@ class DiscontinuityContentTest(unittest.TestCase):
 
 
 class BoundaryPredictionTest(unittest.TestCase):
+    def test_equal_aspect_crop_rejects_unrelated_edges(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                result = edge_control(reverse)
+                self.assertEqual(result["accepted_unrelated"], 0)
+                self.assertEqual(result["observed_ms"], result["expected_ms"])
+
+    def test_moving_crop_covers_both_ends(self):
+        for result in film_baseline():
+            with self.subTest(lhs=result["lhs"]):
+                self.assertEqual(result["relation"], "GLOBAL_LINEAR")
+                self.assertEqual(result["edges"], [(0, 0), (62240, 62240)])
+
     @parameterized.expand([
         (edge, reverse) for edge in ("tail", "head") for reverse in (False, True)
     ])
@@ -352,40 +424,24 @@ class PairMatcherIntegrationTest(MeltTestBase):
         # A real movie body has several cuts — this is not a degenerate match.
         self.assertGreaterEqual(len(body_grass), 5)
 
-    def test_pair_matcher_precision(self):
-        """Multi-scene sample (82.6s) vs VHS degraded version (78.7s, 1.05x speed, crop, blur)."""
-        file1 = add_to_test_dir(self.wd.path, self.sample_video_file)
-        file2 = add_to_test_dir(self.wd.path, self.sample_vhs_video_file)
-
-        interruption = generic_utils.InterruptibleProcess()
-        pair_matcher = self._make_pair_matcher(interruption, file1, file2, logging.getLogger("PM"))
-        # Keep boundary-search decisions available for platform-specific failures,
-        # without printing the full trace for successful runs.
-        with self.assertLogs("PM", level="DEBUG") as trace:
-            mappings = pair_matcher.create_segments_mapping().mapping
-        diagnostics = "\n".join(trace.output)
-
-        # At least 6 pairs across the 82s video
-        self.assertGreaterEqual(len(mappings), 6, diagnostics)
-        # Edge: first pair snapped to (0, 0)
-        self.assertEqual(mappings[0], (0, 0), diagnostics)
-        # Edge: last pair near video duration
-        self.assertAlmostEqual(mappings[-1][0], 82582, delta=500)
-        self.assertAlmostEqual(mappings[-1][1], 78700, delta=500)
-        # Monotonicity
-        for i in range(1, len(mappings)):
-            self.assertGreaterEqual(mappings[i][0], mappings[i-1][0])
-            self.assertGreaterEqual(mappings[i][1], mappings[i-1][1])
-
-        # Both edges snapped to video boundaries. Full coverage.
-        coverage = matching_analysis.coverage_summary(
-            mappings,
-            video_utils.get_video_duration(file1),
-            video_utils.get_video_duration(file2),
-            lhs_fps=pair_matcher.lhs.fps,
-            rhs_fps=pair_matcher.rhs.fps,
-        )
-        self.assertTrue(coverage["full_coverage"])
+    @parameterized.expand([("original", False), ("vhs", True)])
+    def test_pair_matcher_vhs_long_shots(self, _name, reverse):
+        """Five long shots at 1.05x speed with a moving crop, blur and frame resampling."""
+        paths = [self.sample_video_file, self.sample_vhs_video_file]
+        if reverse:
+            paths.reverse()
+        matcher = self._make_pair_matcher(generic_utils.InterruptibleProcess(), *paths)
+        result = matcher.create_segments_mapping()
+        self.assertEqual(result.relation, MappingRelation.GLOBAL_LINEAR, result.unresolved_reason)
+        self.assertGreaterEqual(len(result.discovery.pairs), 6)
+        self.assertGreaterEqual(len(result.mapping), 6)
+        self.assertEqual(result.mapping[0], (min(matcher.lhs.all_frames), min(matcher.rhs.all_frames)))
+        self.assertEqual(result.mapping[-1], (max(matcher.lhs.all_frames), max(matcher.rhs.all_frames)))
+        start = min((matcher.rhs if reverse else matcher.lhs).all_frames)
+        for left, right in result.mapping:
+            original, degraded = (right, left) if reverse else (left, right)
+            self.assertAlmostEqual(original - start, degraded * 1.05, delta=80)
+        _validate(result)
 
     def test_pair_matcher_black_intro_same_length(self):
         """Both files have the same length black intro — boundary should extend through it."""
@@ -576,6 +632,44 @@ class PairMatcherIntegrationTest(MeltTestBase):
         )
         self.assertTrue(coverage["full_coverage"])
 
+    @parameterized.expand([("wide_base", False), ("pan_and_scan_base", True)])
+    def test_pair_matcher_ultra_wide_vs_pan_and_scan(self, _name, reverse):
+        """Same content: an ultra-wide master and a pan & scan transfer of it.
+
+        LHS is a spliced ~2.93:1 master (the geometry of a Cinerama
+        "smilebox" Blu-ray); RHS shows a full-height window of only ~47% of
+        its width, downscaled and lower quality, like a 4:3 TV transfer.
+        The window jumps between shots and pans during one of them.  Both
+        share one timeline, so every pair must be exact and the mapping
+        must cover both videos edge to edge.
+
+        Regression: frames were squashed to a square before hashing, so a
+        pan & scan window never resembled its ultra-wide original.  On a
+        real Blu-ray vs TV transfer of one film, scene matching found no
+        pairs at all ("No matching pairs found between the two files").
+        """
+        file1_path, file2_path = self.edge_fixtures["pan_and_scan"]
+        if reverse:
+            file1_path, file2_path = file2_path, file1_path
+
+        interruption = generic_utils.InterruptibleProcess()
+        pair_matcher = self._make_pair_matcher(interruption, file1_path, file2_path)
+        result = pair_matcher.create_segments_mapping()
+
+        self.assertEqual(result.relation, MappingRelation.GLOBAL_LINEAR)
+        self.assertEqual({rhs - lhs for lhs, rhs in result.mapping}, {0})
+
+        self.assertEqual(result.mapping[0], (0, 0))
+        self.assertEqual(result.mapping[-1], (max(pair_matcher.lhs.all_frames), max(pair_matcher.rhs.all_frames)))
+        coverage = matching_analysis.coverage_summary(
+            result.mapping,
+            video_utils.get_video_duration(file1_path),
+            video_utils.get_video_duration(file2_path),
+            lhs_fps=pair_matcher.lhs.fps,
+            rhs_fps=pair_matcher.rhs.fps,
+        )
+        self.assertTrue(coverage["full_coverage"])
+
     def test_pair_matcher_different_intro_same_length(self):
         """Files have different high-entropy intros of similar length, then shared content."""
         file1_path, file2_path = self.edge_fixtures["diff_intro_same"]
@@ -607,7 +701,7 @@ class PairMatcherIntegrationTest(MeltTestBase):
         )
         # Both files have 3s intros (grass / atoms). Common content starts at ~3s.
         # Start gaps must match the known intro duration within 1s tolerance.
-        # End gaps effectively 0 — boundary walk + snap reaches video edge.
+        # End gaps effectively 0 — verified extrapolation reaches the video edge.
         self.assertFalse(coverage["full_coverage"])
         self.assertAlmostEqual(coverage["lhs_start_gap_s"], 3.0, delta=1.0)
         self.assertAlmostEqual(coverage["rhs_start_gap_s"], 3.0, delta=1.0)
@@ -645,7 +739,7 @@ class PairMatcherIntegrationTest(MeltTestBase):
         )
         # LHS has 2s grass intro, RHS has 5s atoms intro.
         # Start gaps must match known intro durations within 1s tolerance.
-        # End gaps effectively 0 — boundary walk + snap reaches video edge.
+        # End gaps effectively 0 — verified extrapolation reaches the video edge.
         self.assertFalse(coverage["full_coverage"])
         self.assertAlmostEqual(coverage["lhs_start_gap_s"], 2.0, delta=1.0)
         self.assertAlmostEqual(coverage["rhs_start_gap_s"], 5.0, delta=1.0)

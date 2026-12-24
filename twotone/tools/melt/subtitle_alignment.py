@@ -2,7 +2,6 @@
 
 import logging
 import os
-from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -11,7 +10,7 @@ import pysubs2
 from ..utils import files_utils, process_utils, subtitles_utils, video_utils
 from . import matching_analysis
 from .melt_common import SubtitleStreamRef, file_tracks, find_track
-from .pair_matcher import MappingRelation, SegmentsMappingResult
+from .pair_matcher import SegmentsMappingResult
 from .track_timeline import mkvmerge_preserves_start
 
 
@@ -57,19 +56,13 @@ class SubtitleAlignment:
     def map_timestamp(
         timestamp_ms: int,
         mapping: Sequence[tuple[int, int]],
-        relation: MappingRelation,
     ) -> int:
+        """Map a source timestamp along the line through the outermost anchors."""
         if len(mapping) < 2:
             raise RuntimeError("Subtitle timeline mapping needs at least two anchors.")
 
-        if relation is MappingRelation.GLOBAL_LINEAR:
-            lhs_start, rhs_start = mapping[0]
-            lhs_end, rhs_end = mapping[-1]
-        else:
-            rhs_values = [pair[1] for pair in mapping]
-            index = min(max(0, bisect_right(rhs_values, timestamp_ms) - 1), len(mapping) - 2)
-            lhs_start, rhs_start = mapping[index]
-            lhs_end, rhs_end = mapping[index + 1]
+        lhs_start, rhs_start = mapping[0]
+        lhs_end, rhs_end = mapping[-1]
 
         rhs_span = rhs_end - rhs_start
         if rhs_span <= 0:
@@ -120,12 +113,10 @@ class SubtitleAlignment:
             mapped_start = cls.map_timestamp(
                 min(max(source_start, first_rhs), last_rhs),
                 mapping,
-                matching.relation,
             )
             mapped_end = cls.map_timestamp(
                 min(max(source_end, first_rhs), last_rhs),
                 mapping,
-                matching.relation,
             )
             event.start = mapped_start + output_mapping_to_video_ms
             event.end = mapped_end + output_mapping_to_video_ms
@@ -160,7 +151,8 @@ class SubtitleAlignment:
                 process_utils.start_process(
                     "ffmpeg",
                     [
-                        "-y",
+                        # Retime source-clock cues, as with mkvextract.
+                        "-y", "-copyts",
                         "-i", subtitle_stream.path,
                         "-map", f"0:{subtitle_stream.ffprobe_stream_index}",
                         "-c:s", "ass",

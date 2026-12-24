@@ -1,6 +1,9 @@
+import json
 import logging
 import os
+import subprocess
 import tempfile
+from array import array
 import unittest
 from contextlib import contextmanager
 from unittest.mock import Mock, patch
@@ -730,12 +733,128 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             with open(expected_pcm, "rb") as expected, open(actual_pcm, "rb") as actual:
                 self.assertEqual(actual.read(), expected.read())
 
+    @staticmethod
+    def _mux_timed_tracks(performer, base, source, *, chapters=None, subtitles=False):
+        video = (VideoStreamRef(base, 0, 0, None),)
+        audio = () if subtitles else (AudioStreamRef(source, 1, 1, "eng"),)
+        cues = (SubtitleStreamRef(source, 1, 1, "eng"),) if subtitles else ()
+        inputs = MeltInputFiles([base] if base == source else [base, source])
+        performer.timeline.set_input_file_ids(inputs.ids)
+        plan = performer.timeline.plan_preparation(video, audio, cues, set(), chapters)
+        length = performer.timeline.media_analysis.probe(base).primary_video_track["length"]
+        group = MeltGroupPlan(
+            input_files=inputs, video_streams=video, audio_streams=audio, subtitle_streams=cues,
+            chapter_source=chapters, preparation=plan,
+            files_details={base: {"tracks": {"video": [{"tid": 0, "length": length}]}}},
+        )
+        performer.process_duplicates((MeltTitlePlan("test", (group,)),))
+        return os.path.join(performer.output_dir, "test", "output.mkv"), plan
+
+    def test_vfr_subtitles_and_chapters_follow_the_same_origin(self):
+        performer = self._make_performer()
+        root = performer.workspace.root
+        base = os.path.join(root, "base.mkv")
+        path = os.path.join(root, "offset.mkv")
+        metadata = os.path.join(root, "chapters.txt")
+        subtitles = os.path.join(root, "cue.srt")
+        with open(metadata, "w") as file:
+            file.write(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=3500\nEND=5500\ntitle=Test\n")
+        with open(subtitles, "w") as file:
+            file.write("1\n00:00:03,600 --> 00:00:04,200\nCue\n")
+        for output, offset in ((base, 0), (path, 3)):
+            run_ffmpeg([
+                "-y", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=4",
+                "-i", subtitles, "-i", metadata, "-map", "0:v", "-map", "1:s", "-map_chapters", "2",
+                "-vf", f"setpts=PTS+{offset}/TB+gte(N\\,50)", "-fps_mode", "passthrough",
+                "-c:v", "ffv1", "-c:s", "srt", output,
+            ], expected_path=output)
+        result, _ = self._mux_timed_tracks(performer, base, path, chapters=path, subtitles=True)
+        data = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_chapters", "-show_packets",
+            "-show_entries", "packet=stream_index,pts,duration", "-of", "json", result,
+        ]))
+        self.assertEqual(float(data["chapters"][0]["start_time"]), 0.5)
+        packets = data["packets"]
+        self.assertEqual([(p["pts"], p["duration"]) for p in packets if p["stream_index"] == 1], [(600, 600)])
+        self.assertEqual([p["pts"] for p in packets if p["stream_index"] == 0],
+                         [40 * (i + (i >= 50)) for i in range(100)])
+
+    def test_negative_matroska_origin_is_rebased_once(self):
+        performer = self._make_performer()
+        path = os.path.join(performer.workspace.root, "negative.mkv")
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=3",
+            "-f", "lavfi", "-i", "sine=r=48000:d=3",
+            "-vf", "setpts=PTS-0.8/TB", "-af", "asetpts=PTS-0.4/TB",
+            "-fps_mode", "passthrough", "-avoid_negative_ts", "disabled",
+            "-c:v", "ffv1", "-c:a", "pcm_s16le", path,
+        ], expected_path=path)
+        result, plan = self._mux_timed_tracks(performer, path, path)
+        self.assertEqual(plan.clocks[path].to_source(400), -400)
+        self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "video", 0), 0)
+        self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "audio", 1), 400)
+        self.assertEqual(performer.timeline.audio_coverage(result, 1).sample_count, 144000)
+
+    def test_mp4_joint_passthrough_keeps_one_origin_and_chapters(self):
+        performer = self._make_performer()
+        path = os.path.join(performer.workspace.root, "offset.mp4")
+        metadata = os.path.join(performer.workspace.root, "chapters.txt")
+        with open(metadata, "w") as file:
+            file.write(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=3500\nEND=5500\ntitle=Test\n")
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=4",
+            "-f", "lavfi", "-i", "sine=r=48000:d=1", "-i", metadata, "-map_chapters", "2",
+            "-vf", "setpts=PTS+3/TB", "-af", "asetpts=PTS+5/TB",
+            "-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "alac", path,
+        ], expected_path=path)
+        result, _ = self._mux_timed_tracks(performer, path, path, chapters=path)
+        self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "video", 0), 3000)
+        self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "audio", 1), 5000)
+        chapters = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_chapters", "-of", "json", result,
+        ]))["chapters"]
+        self.assertEqual(float(chapters[0]["start_time"]), 3.5)
+
+    @parameterized.expand([("mkv", 3, 5), ("mp4", 3, 5), ("mkv", 5, 3), ("mp4", 5, 3)])
+    def test_mux_relocates_audio_with_its_source_video(self, extension, video_start, audio_start):
+        performer = self._make_performer()
+        base = os.path.join(performer.workspace.root, "base.mkv")
+        path = os.path.join(performer.workspace.root, "source." + extension)
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=4", "-c:v", "ffv1", base,
+        ], expected_path=base)
+        run_ffmpeg([
+            "-y", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=4",
+            "-f", "lavfi", "-i", "aevalsrc=eq(n\\,4800)+eq(n\\,60000):s=48000:d=1.315",
+            "-vf", f"setpts=PTS+{video_start}/TB", "-af", f"asetpts=PTS+{audio_start}/TB",
+            "-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "aac", path,
+        ], expected_path=path)
+        result, _ = self._mux_timed_tracks(performer, base, path)
+        # Pair raw decoder samples with their raw PTS. On exposing builds
+        # those samples still include the output AAC encoder delay.
+        start = performer.timeline.source_stream_start_offset_ms(result, "audio", 1)
+        picture = performer.timeline.source_stream_start_offset_ms(result, "video", 0)
+        # MP4 edits can retain an unsignalled access unit before the impulse.
+        # Matroska CodecDelay does not move the first playable sample.
+        original_start = (audio_start * 1000 if extension == "mkv" else
+                          performer.timeline.source_stream_start_offset_ms(path, "audio", 1))
+        self.assertEqual(picture, max(0, video_start * 1000 - original_start))
+        samples = array("h", subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", result, "-map", "0:a", "-f", "s16le", "-",
+        ]))
+        for expected in (4800, 60000):
+            center = expected + ((audio_start - video_start) * 1000 + picture - start) * 48
+            peak = max(range(center - 1500, center + 1500), key=lambda i: abs(samples[i]))
+            self.assertGreater(abs(samples[peak]), 1000)
+            self.assertAlmostEqual((start - picture) * 48 + peak,
+                                   (audio_start - video_start) * 48000 + expected, delta=48)
+
     def test_length_matching_audio_uses_direct_passthrough_when_safe(self):
         performer = self._make_performer()
         base_video = "/tmp/base.mkv"
         source_audio = "/tmp/source.mkv"
 
-        with patch("twotone.tools.melt.melt_performer.video_track_duration_ms", return_value=6000), \
+        with patch("twotone.tools.melt.melt_performer.planned_video_duration_ms", return_value=6000), \
              patch.object(performer, "_base_output_end_ms", return_value=6000), \
              patch.object(performer, "_base_audio_end_ms", return_value=6000), \
              patch.object(performer.timeline, "source_stream_start_offset_ms", return_value=0), \
@@ -764,7 +883,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         performer = self._make_performer()
         base_video = "/tmp/base.mkv"
 
-        with patch("twotone.tools.melt.melt_performer.video_track_duration_ms", return_value=6000), \
+        with patch("twotone.tools.melt.melt_performer.planned_video_duration_ms", return_value=6000), \
              patch.object(performer, "_base_output_end_ms", return_value=6000), \
              patch.object(performer, "_base_audio_end_ms", return_value=5900), \
              patch.object(performer.timeline, "audio_content_start_ms", return_value=0), \
@@ -793,7 +912,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         base_video = "/tmp/base.mkv"
         attachment_source = "/tmp/cover.mkv"
 
-        with patch("twotone.tools.melt.melt_performer.video_track_duration_ms", return_value=6000), \
+        with patch("twotone.tools.melt.melt_performer.planned_video_duration_ms", return_value=6000), \
              patch.object(performer, "_base_output_end_ms", return_value=6000), \
              patch.object(performer, "_base_audio_end_ms", return_value=None), \
              patch.object(performer.timeline, "source_stream_start_offset_ms", return_value=0), \
@@ -841,7 +960,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             return AudioStreamRef(normalized_path, 0, 0, stream.language)
 
         with self.assertLogs(performer.logger, level=logging.INFO) as logs, \
-             patch("twotone.tools.melt.melt_performer.video_track_duration_ms", return_value=6000), \
+             patch("twotone.tools.melt.melt_performer.planned_video_duration_ms", return_value=6000), \
              patch.object(performer, "_base_output_end_ms", return_value=6000), \
              patch.object(performer, "_base_audio_end_ms", return_value=None), \
              patch.object(performer.timeline, "source_stream_end_offset_ms", return_value=5900), \

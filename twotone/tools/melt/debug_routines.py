@@ -4,7 +4,8 @@ import os
 import shutil
 
 from collections.abc import Callable
-from typing import Literal
+from fractions import Fraction
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
 
@@ -12,7 +13,12 @@ from ..utils import generic_utils
 from . import matching_analysis
 from .matching_analysis import CoverageSummary, Discontinuity, DiscontinuityGroup
 from .melt_common import FramesInfo, format_timestamp_range
+from .ordered_matching import Pair
 from .phash_cache import PhashCache
+from .regional_matching import Gap, RegionalMapping
+
+if TYPE_CHECKING:
+    from .pair_matcher import SegmentsMappingResult
 
 
 def _frame_path(frames: FramesInfo, timestamp: int) -> str | None:
@@ -251,17 +257,148 @@ def render_overlap_diagram(
     return lines
 
 
+class RegionalReport(NamedTuple):
+    text: str
+    pictures: tuple[Pair, ...]
+
+
+def _ms(value: Fraction | float | None) -> str:
+    return "?" if value is None else f"{float(value):.3f}".rstrip("0").rstrip(".")
+
+
+def gap_location(gap: Gap, lhs_id: int, rhs_id: int) -> str:
+    return (
+        f"at {_ms(gap.start_ms[0])} ms in #{lhs_id} "
+        f"and {_ms(gap.start_ms[1])} ms in #{rhs_id}"
+    )
+
+
+def _coverage_row(
+    evidence: RegionalMapping, side: int, file_id: int, origin: int, duration: int | None,
+) -> str:
+    """Sum the union on one input clock. A last decoded start is a lower
+    bound when the final picture has no reliable exclusive end.
+    """
+    parts = []
+    shared = Fraction(0)
+    previous = Fraction(origin)
+    complete = True
+    for i, region in enumerate(evidence.regions):
+        start, end = region.start.at_ms[side], region.end.at_ms[side]
+        if start is None:
+            complete = False
+            parts.append("?")
+            continue
+        if start > previous:
+            label = "?" if i and evidence.gaps[i - 1].kind == "unresolved" else "gap"
+            parts.append(f"{label} {_ms(start - previous)}")
+        if end is None:
+            complete = False
+            end = Fraction(region.end.placement_ms[side])
+        length = max(Fraction(0), end - max(previous, start))
+        shared += length
+        previous = max(previous, end)
+        parts.append(f"R{i + 1} {_ms(length)}" + ("+?" if region.end.at_ms[side] is None else ""))
+    if duration is not None and complete and origin + duration > previous:
+        parts.append(f"gap {_ms(origin + duration - previous)}")
+    elif duration is None:
+        parts.append("?")
+    total = f"of {duration} ms" if duration is not None else "(duration unknown)"
+    qualifier = "" if complete else "at least "
+    return f"  #{file_id} |{' | '.join(parts)}|  {qualifier}{_ms(shared)} ms shared {total}"
+
+
+def _regional_report(
+    matching: "SegmentsMappingResult", evidence: RegionalMapping,
+    durations: tuple[int | None, int | None], ids: tuple[int, int],
+) -> RegionalReport:
+    frames = matching.lhs_all_frames, matching.rhs_all_frames
+    pictures: list[Pair] = []
+    lines = [f"Video coverage #{ids[0]} ↔ #{ids[1]} (sampled evidence)"]
+    clock = evidence.clock
+    if clock.tempo is not None:
+        lines.append(f"  Within-region time ratio #{ids[1]}/#{ids[0]} = {clock.tempo:.8f}")
+    if clock.max_residual_ms is not None:
+        lines.append(f"  Maximum timing residual {_ms(clock.max_residual_ms)} ms")
+    reasons = (evidence.correspondence_uncertainty, clock.uncertainty, matching.unresolved_reason)
+    for reason in dict.fromkeys(reasons):
+        if reason:
+            lines.append(f"  Uncertainty: {reason}")
+    if matching.discovery.alternative:
+        primary = matching.discovery.pairs
+        alternative = matching.discovery.alternative
+        for label, sequence, other in (
+            ("Candidate", primary, set(alternative)),
+            ("Competing", alternative, set(primary)),
+        ):
+            if sequence:
+                pair = next((p for p in sequence if p not in other), sequence[0])
+                lines.append(f"  {label} sequence includes {pair} ms")
+                pictures.append(pair)
+
+    for i, region in enumerate(evidence.regions):
+        first, last = region.start, region.end
+        pictures.extend((first.support, last.support))
+        if i:
+            gap = evidence.gaps[i - 1]
+            before, after = evidence.regions[i - 1].end.support, first.support
+            kind = {"lhs_only": "base only", "rhs_only": "source only", "replaced": "replaced",
+                    "unresolved": "unresolved"}[gap.kind]
+            lines.append(f"  Gap {i} ({kind})")
+            for side, file_id in enumerate(ids):
+                previous_frame = frames[side].get(before[side])
+                next_frame = frames[side].get(after[side])
+                lines.append(
+                    f"    #{file_id} [{_ms(gap.start_ms[side])}, {_ms(gap.end_ms[side])}) ms, "
+                    f"frames {previous_frame['frame_id'] if previous_frame else '?'} -> "
+                    f"{next_frame['frame_id'] if next_frame else '?'} "
+                    f"at {before[side]} -> {after[side]} ms"
+                )
+            if gap.kind == "unresolved" and not evidence.pts_defects:
+                lines.append("    A cut, a timing change or an ambiguous picture match may explain the step.")
+        spans = " ↔ ".join(f"#{file_id} [{_ms(first.at_ms[k])}, {_ms(last.at_ms[k])})"
+                           for k, file_id in enumerate(ids))
+        lines.append(f"  R{i + 1} {spans} ms, offset {_ms(region.offset_ms)} ms, "
+                     f"{len(region.observations)} observations, edges {first.status}/{last.status}")
+        for edge in (first, last):
+            if edge.support != edge.placement_ms:
+                lines.append(f"    Placement {edge.placement_ms} ms supported by pictures at {edge.support} ms")
+    for label, steps in (("Frame", matching.content_discontinuities), ("PTS", evidence.pts_defects)):
+        for left, next_left, right, next_right, delta in steps:
+            pictures.extend(((left, right), (next_left, next_right)))
+            lines.append(
+                f"  {label} step #{ids[0]} {left} -> {next_left} ms, "
+                f"#{ids[1]} {right} -> {next_right} ms, residual {delta:+d} ms"
+            )
+    if evidence.regions and not evidence.correspondence_uncertainty:
+        lines.append("Overlap diagram (ms on each input timeline)")
+        for k, file_id in enumerate(ids):
+            lines.append(_coverage_row(evidence, k, file_id, min(frames[k], default=0), durations[k]))
+    return RegionalReport("\n".join(lines), tuple(dict.fromkeys(pictures)))
+
+
 def log_coverage(
     logger: logging.Logger,
-    mappings: list[tuple[int, int]],
-    lhs_duration_ms: int,
-    rhs_duration_ms: int,
-    lhs_fps: float,
-    rhs_fps: float,
+    matching: "SegmentsMappingResult",
+    lhs_duration_ms: int | None,
+    rhs_duration_ms: int | None,
     lhs_id: int,
     rhs_id: int,
-) -> None:
-    """Log the exact coverage report for one compared file pair."""
+) -> RegionalReport | None:
+    """Report one file pair before validation, even if a duration is unknown."""
+    if matching.regional is not None:
+        report = _regional_report(matching, matching.regional, (lhs_duration_ms, rhs_duration_ms), (lhs_id, rhs_id))
+        logger.info("%s", report.text)
+        return report
+    if lhs_duration_ms is None or rhs_duration_ms is None:
+        logger.info("Video coverage #%d ↔ #%d: duration unknown, %d matched pairs",
+                    lhs_id, rhs_id, len(matching.mapping))
+        return None
+    if not matching.mapping or matching.content_discontinuities or matching.timing_discontinuities:
+        logger.info("Video coverage #%d ↔ #%d is unresolved", lhs_id, rhs_id)
+        return None
+    mappings = matching.mapping
+    lhs_fps, rhs_fps = matching.lhs_fps, matching.rhs_fps
     summary = matching_analysis.coverage_summary(
         mappings,
         lhs_duration_ms,
@@ -274,8 +411,8 @@ def log_coverage(
     same_length = lhs_duration_ms == rhs_duration_ms
 
     if same_length and same_speed and summary["full_coverage"]:
-        logger.info("Files are 100%% visually identical: #%d ↔ #%d", lhs_id, rhs_id)
-        return
+        logger.info("Matched span covers both video timelines: #%d ↔ #%d", lhs_id, rhs_id)
+        return None
 
     lhs_length = generic_utils.ms_to_time(lhs_duration_ms)
     rhs_length = generic_utils.ms_to_time(rhs_duration_ms)
@@ -324,6 +461,7 @@ def log_coverage(
     )
     if diagram:
         logger.info("Overlap diagram:\n%s", "\n".join(diagram))
+    return None
 
 
 def log_relation_diagnostics(
@@ -374,8 +512,7 @@ def log_relation_diagnostics(
         "  frame-offset median=%.2f std=%.2f (constant offset needs std<=%.1f, "
         "else RANSAC drift with slope within %.2f of 1.0 or of the fps ratio); "
         "matched frame span=%.0f; observed time ratio=%.4f; "
-        "frame slope=%.5f -> audio time scale=%.5f (audio is globally "
-        "time-scaled by this factor)",
+        "frame slope=%.5f, nominal time ratio=%.5f",
         diagnostics.median_offset,
         diagnostics.std_offset,
         max_constant_offset_std,
@@ -418,7 +555,7 @@ def log_global_linear_relation(
         )
 
     if abs(time_scale - 1.0) > 0.005:
-        relation_text += f", audio time-scaled by {time_scale:.5f}"
+        relation_text += f", nominal time ratio {time_scale:.5f}"
 
     logger.info(
         "Files %s and %s share content with %s.",
@@ -602,33 +739,6 @@ def log_timing_discontinuities(
         )
 
 
-def log_content_discontinuities(
-    logger: logging.Logger,
-    discontinuities: tuple[Discontinuity, ...],
-    *,
-    lhs_id: int,
-    rhs_id: int,
-    rhs_fps: float,
-    include_frame_deficit: bool,
-) -> None:
-    for lhs_from, lhs_to, rhs_from, rhs_to, deficit in discontinuities:
-        suffix = (
-            f", {deficit * rhs_fps / 1000:+.1f} frames"
-            if include_frame_deficit
-            else ""
-        )
-        logger.error(
-            "  Suspected content discontinuity: %s in #%d ↔ %s in #%d "
-            "(%+d ms%s)",
-            format_timestamp_range(lhs_from, lhs_to),
-            lhs_id,
-            format_timestamp_range(rhs_from, rhs_to),
-            rhs_id,
-            deficit,
-            suffix,
-        )
-
-
 class DebugRoutines:
     def __init__(self, debug_dir: str, lhs_all_frames: FramesInfo, rhs_all_frames: FramesInfo) -> None:
         self.it = 0
@@ -672,27 +782,22 @@ class DebugRoutines:
                     os.path.join(target_dir, f"{i:06d}_rhs_{rhs_ts:08d}"),
                 )
 
-    def dump_pairs(self, matches: list[tuple[int, int, int, int]]) -> None:
-        target_dir = os.path.join(self.debug_dir, f"#{self.it} subsegments")
-        self.it += 1
-
-        os.makedirs(target_dir)
-
-        for i, (lhs_ts_b, lhs_ts_e, rhs_ts_b, rhs_ts_e) in enumerate(matches):
-            for ts, side, tag in [
-                (lhs_ts_b, self.lhs_all_frames, f"lhs_b_{lhs_ts_b:08d}"),
-                (lhs_ts_e, self.lhs_all_frames, f"lhs_e_{lhs_ts_e:08d}"),
-                (rhs_ts_b, self.rhs_all_frames, f"rhs_b_{rhs_ts_b:08d}"),
-                (rhs_ts_e, self.rhs_all_frames, f"rhs_e_{rhs_ts_e:08d}"),
-            ]:
-                info = side.get(ts)
-                path = info.get("path") if info else None
-                # Frames extracted into a removed working directory are gone.
-                if path and os.path.exists(path):
-                    self._link_file(
-                        path,
-                        os.path.join(target_dir, f"{i:06d}_{tag}"),
-                    )
+    def dump_regional(self, report: RegionalReport) -> str:
+        """Link just the images cited by the report, never a whole intermission."""
+        target = os.path.join(self.debug_dir, "regional")
+        os.makedirs(target)
+        details = os.path.join(target, "details.txt")
+        with open(details, "w", encoding="utf-8") as file:
+            file.write(report.text + "\n")
+        for l, r in report.pictures:
+            for label, t, frames in (("lhs", l, self.lhs_all_frames), ("rhs", r, self.rhs_all_frames)):
+                path = _frame_path(frames, t)
+                if path:
+                    name = f"{label}_{frames[t]['frame_id']}_{t}{os.path.splitext(path)[1]}"
+                    destination = os.path.join(target, name)
+                    if not os.path.lexists(destination):
+                        self._link_file(path, destination)
+        return details
 
     def dump_content_discontinuities(
         self,

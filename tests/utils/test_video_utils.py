@@ -14,6 +14,9 @@ from common import (
     write_subtitle,
 )
 from parameterized import parameterized
+from PIL import Image
+
+from twotone.tools.melt.melt_cache import MeltCache
 
 from twotone.tools.utils import generic_utils, media_analysis, process_utils, subtitles_utils, video_utils
 
@@ -81,6 +84,156 @@ class UtilsTests(TwoToneTestCase):
                 r"ffprobe returned invalid metadata for input\.mkv: expected a JSON object",
             ):
                 video_utils.get_video_full_info("input.mkv", logger=self.logger)
+
+    def test_scan_rejects_two_starts_in_one_millisecond(self):
+        path = os.path.join(self.wd.path, "collision.nut")
+        run_ffmpeg([
+            "-f", "lavfi", "-i", "testsrc=size=32x24:rate=4000",
+            "-frames:v", "4", "-c:v", "ffv1", path,
+        ])
+        session = media_analysis.MediaAnalysisSession(
+            self.workspace, generic_utils.InterruptibleProcess(), self.logger,
+        )
+        with self.assertRaisesRegex(RuntimeError, r"collision.nut 0:v:0.*0 ms.*frame_id=0.*frame_id=1"):
+            session.fulfill(media_analysis.MediaAnalysisRequest(
+                path, "film", media_analysis.MediaAnalysisFeature.FRAME_TIMESTAMPS,
+            ))
+
+    @parameterized.expand([("ordinal", 2, 400), ("ticks", 1, 401)])
+    def test_exact_extraction_rejects_wrong_image_at_same_millisecond(self, _case, ordinal, pts):
+        observation = video_utils.FrameObservation(1, 400, Fraction(1, 10000))
+        frames = media_analysis.FrameTimeline((observation,), None).legacy_frames("input.mkv")
+
+        def extract(args, _interruption, **_kwargs):
+            with open(args[args.index("-stats_enc_pre:v:0") + 1], "w") as file:
+                file.write(f"{ordinal} {pts} 1/10000\n")
+            with open(args[-1].replace("%08d", "00000001"), "wb") as file:
+                file.write(b"frame")
+            return Mock(returncode=0), []
+
+        with patch.object(video_utils, "_start_ffmpeg_streaming", side_effect=extract):
+            with self.assertRaisesRegex(RuntimeError, "input.mkv 0:v:0.*expected.*got"):
+                video_utils.extract_frames_at_ranges("input.mkv", self.wd.path, [(1, 1)], frames)
+        self.assertIsNone(frames[40]["path"])
+
+    @parameterized.expand(["mp4", "mkv"])
+    def test_cold_seek_matches_sequential_across_gops_and_reuses_images(self, ext):
+        path = os.path.join(self.wd.path, "long." + ext)
+        run_ffmpeg([
+            "-f", "lavfi", "-i", "testsrc2=s=64x48:r=24000/1001:d=70",
+            "-c:v", "libx264", "-bf", "3", "-g", "48", "-sc_threshold", "0",
+            "-output_ts_offset", "3.123", path,
+        ])
+        session = media_analysis.MediaAnalysisSession(
+            self.workspace, generic_utils.InterruptibleProcess(), self.logger,
+        )
+        frames = session.fulfill(media_analysis.MediaAnalysisRequest(
+            path, "film", media_analysis.MediaAnalysisFeature.FRAME_TIMESTAMPS,
+        )).frames_copy()
+        requests = [(1536, 1537), (767, 769), (768, 769)]
+        with patch.object(video_utils, "_start_ffmpeg_streaming",
+                          wraps=video_utils._start_ffmpeg_streaming) as start:
+            with self.assertLogs(self.logger, level="DEBUG") as logs:
+                for _ in range(2):
+                    video_utils.extract_frames_at_ranges(
+                        path, self.wd.path, requests, frames, format="png", scale=1.0, logger=self.logger,
+                    )
+            self.assertEqual(start.call_count, 2)
+            for call in start.call_args_list:
+                self.assertIn("-ss", call.args[0])
+            work = [r.args[0] for r in logs.records if r.msg.startswith("Decoded %s frames")]
+            self.assertEqual(len(work), 2)
+            self.assertTrue(all(0 < count < 200 for count in work), work)
+        run_ffmpeg(["-i", path, "-vf", r"select=between(n\,767\,769)+between(n\,1536\,1537)",
+                    "-fps_mode", "passthrough", os.path.join(self.wd.path, "ref_%d.png")])
+        extracted = [info for info in frames.values() if info["path"]]
+        self.assertEqual([f["frame_id"] for f in extracted], [767, 768, 769, 1536, 1537])
+        for index, info in enumerate(extracted, 1):
+            with Image.open(info["path"]) as actual, Image.open(os.path.join(self.wd.path, f"ref_{index}.png")) as ref:
+                self.assertEqual(actual.tobytes(), ref.tobytes())
+
+    def test_seek_rejects_wrong_absolute_ordinal_and_discards_previous_windows(self):
+        observations = tuple(video_utils.FrameObservation(i, i * 40, Fraction(1, 1000)) for i in range(1001))
+        frames = media_analysis.FrameTimeline(observations, None).legacy_frames("gap.mkv")
+        target = os.path.join(self.wd.path, "selected")
+        os.mkdir(target)
+
+        with patch("shutil.disk_usage", return_value=Mock(free=0)), self.assertRaisesRegex(RuntimeError, "space"):
+            video_utils.extract_frames_at_ranges("gap.mkv", target, [(0, 0)], frames, scale=(960, -2))
+
+        def extract(args, _interruption, **_kwargs):
+            # The second window returns the requested PTS but skips a picture.
+            rows = ["0 36000 1/1000", "99 40000 1/1000"] if "-ss" in args else ["0 0 1/1000"]
+            with open(args[args.index("-stats_enc_pre:v:0") + 1], "w") as stats:
+                for index, row in enumerate(rows, 1):
+                    print(row, file=stats)
+                    with open(args[-1].replace("%08d", f"{index:08d}"), "wb") as file:
+                        file.write(b"frame")
+            return Mock(returncode=0), []
+
+        with patch.object(video_utils, "_start_ffmpeg_streaming", side_effect=extract) as start:
+            with self.assertRaisesRegex(RuntimeError, "40000.*expected.*frame_id=1000.*got.*frame_id=999"):
+                video_utils.extract_frames_at_ranges("gap.mkv", target, [(0, 0), (1000, 1000)], frames)
+        self.assertEqual(start.call_count, 3)
+        commands = [call.args[0] for call in start.call_args_list[1:]]
+        seeks = [float(args[args.index("-ss") + 1]) for args in commands]
+        self.assertGreater(seeks[0], seeks[1])
+        self.assertGreater(seeks[1], 0)
+        self.assertTrue(all(info["path"] is None for info in frames.values()))
+        self.assertEqual(os.listdir(target), [])
+
+    @parameterized.expand(["-0.020", "0.120"])
+    def test_exact_scan_cache_and_extraction_share_frame_identity(self, offset):
+        path = os.path.join(self.wd.path, "timed.mkv")
+        run_ffmpeg([
+            "-f", "lavfi", "-i", "testsrc=size=32x24:rate=25:duration=1",
+            "-vf", "negate=enable='gte(n,12)'",
+            "-c:v", "ffv1", "-output_ts_offset", offset, "-avoid_negative_ts", "disabled", path,
+        ])
+        cache = MeltCache(os.path.join(self.wd.path, "cache"), self.logger)
+
+        def session():
+            result = media_analysis.MediaAnalysisSession(
+                self.workspace, generic_utils.InterruptibleProcess(), self.logger,
+            )
+            result.set_persistent_cache(cache)
+            return result
+
+        matching = media_analysis.MediaAnalysisRequest(path, "film", media_analysis.MediaAnalysisFeature.MATCHING)
+        cold = session()
+        samples = cold.fulfill(media_analysis.MediaAnalysisRequest(
+            path, "film", media_analysis.MediaAnalysisFeature.IDENTITY_SAMPLES,
+        )).identity_samples
+        fresh = cold.fulfill(matching)
+        self.assertEqual(fresh.timeline.origin, Fraction(offset))
+        self.assertEqual(fresh.timeline.interval(0), (Fraction(offset), Fraction(offset) + Fraction(1, 25)))
+        self.assertEqual(len(fresh.frames), 25)
+        self.assertIn(fresh.timeline.entries[12], [scene.observation for scene in fresh.scene_candidates])
+        for sample in samples:
+            self.assertEqual(fresh.timeline.entries[sample.frame_id], sample.observation)
+            self.assertEqual(fresh.frames[sample.timestamp_ms]["path"], sample.path)
+
+        warm = session()
+        with patch.object(warm, "_scan", side_effect=AssertionError("unexpected rescan")):
+            restored = warm.fulfill(matching)
+        self.assertEqual(restored.timeline, fresh.timeline)
+        self.assertEqual(restored.scene_candidates, fresh.scene_candidates)
+        frames = restored.frames_copy()
+        self.assertTrue(all(info["path"] is None for info in frames.values()))
+        with patch.object(video_utils, "_showinfo_timestamp_correction_ms", side_effect=AssertionError("reprobe")):
+            video_utils.extract_frames_at_ranges(
+                path, self.wd.path, [(0, 0), (12, 12), (24, 24)], frames,
+                format="png", scale=1.0, logger=self.logger,
+            )
+
+        # Independent sequential decode, without the timeline or select filter.
+        run_ffmpeg(["-i", path, "-fps_mode", "passthrough", os.path.join(self.wd.path, "ref_%02d.png")])
+        extracted = {info["frame_id"]: info["path"] for info in frames.values() if info["path"]}
+        self.assertEqual(sorted(extracted), [0, 12, 24])
+        for ordinal, image in extracted.items():
+            reference = os.path.join(self.wd.path, f"ref_{ordinal + 1:02d}.png")
+            with Image.open(image) as actual, Image.open(reference) as expected:
+                self.assertEqual(actual.tobytes(), expected.tobytes())
 
     def test_frame_ranges_use_separate_timestamps_when_frame_ids_restart(self):
         frames = {

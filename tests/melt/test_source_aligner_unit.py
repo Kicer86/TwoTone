@@ -2,6 +2,7 @@ import logging
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from parameterized import parameterized
@@ -16,9 +17,11 @@ from twotone.tools.melt.audio_patcher import (
     VideoToAudioTimeline,
 )
 from twotone.tools.melt.melt_common import AudioStreamRef, FrameSpan, VideoStreamRef
+from twotone.tools.melt.ordered_matching import Discovery
 from twotone.tools.melt.pair_matcher import MappingRelation, PairMatcher, SegmentsMappingResult
+from twotone.tools.melt.regional_matching import Clock, Edge, Gap, Region, RegionalMapping
 from twotone.tools.melt.source_aligner import AlignmentGroup, SourceAligner
-from twotone.tools.melt.track_timeline import TrackTimeline
+from twotone.tools.melt.track_timeline import AudioCoverage, TrackTimeline
 from twotone.tools.tool import ToolRuntimeContext
 from twotone.tools.utils import (
     files_utils,
@@ -184,6 +187,93 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
 
         self.assertEqual(log_coverage.call_args.args[2:4], (6000, 5960))
 
+    def test_intermission_reports_only_shared_intervals_and_dumps_the_same_evidence_on_refusal(self):
+        aligner = self._make_source_aligner()
+        group = AlignmentGroup(file_ids={"left": 1, "right": 2}, base_video=VideoStreamRef("left", 0, 0, None),
+                               base_duration_ms=6000, files_details=_video_details("right", 606000))
+        pairs = [(0, 0), (2960, 2960), (3000, 603000), (5960, 605960)]
+        regions = tuple(
+            Region(Edge(a, a, "observed", a), Edge((b[0] + 40, b[1] + 40), b, "observed", b), (a, b), offset)
+            for a, b, offset in ((pairs[0], pairs[1], 0), (pairs[2], pairs[3], 600000))
+        )
+        evidence = RegionalMapping(regions, (Gap("rhs_only", (3000, 3000), (3000, 603000)),),
+                                   Clock(1, (0, 600000), 0, None), (), None, local_edits=True)
+        with tempfile.TemporaryDirectory() as root:
+            def frames(index):
+                result = {}
+                for pair in pairs:
+                    t = pair[index]
+                    path = os.path.join(root, f"{index}_{t}.png")
+                    with open(path, "wb") as file:
+                        file.write(b"image")
+                    result[t] = {"frame_id": t // 40, "path": path}
+                return result
+            matching = _global_linear_matching(pairs)._replace(
+                regional=evidence, relation=MappingRelation.UNRESOLVED,
+                lhs_all_frames=frames(0), rhs_all_frames=frames(1),
+            )
+            with patch.object(aligner.workspace, "keep", True), \
+                 patch.object(aligner, "_pair_match", return_value=matching), \
+                 self.assertLogs(aligner.logger, "INFO") as logs, \
+                 self.assertRaisesRegex(RuntimeError, "internal edit"):
+                aligner._align_source(group, "right", consumer="audio")
+            output = "\n".join(logs.output)
+            self.assertEqual(output.count("Overlap diagram"), 1)
+            self.assertNotIn("101.000x", output)
+            self.assertNotIn("100% visually identical", output)
+            self.assertNotIn("right", group.aligned_sources)
+            details, = Path(aligner.workspace.root).rglob("details.txt")
+            for text in ("6000 ms shared of 606000 ms", "source only", "[3000, 603000)",
+                         "frames 74 -> 15075", "residual", "600000 ms"):
+                self.assertIn(text, output)
+                self.assertIn(text, details.read_text())
+            self.assertTrue(any("15075" in f.name for f in details.parent.rglob("*.png")))
+
+    def test_missing_durations_are_reported_before_deciding_whether_tracks_can_run(self):
+        aligner = self._make_source_aligner()
+        details = _video_details("right")
+        # A second video track with a known length cannot stand in for the
+        # primary video that the matcher actually saw.
+        details["right"]["tracks"]["video"].append({"tid": 2, "ffprobe_stream_index": 2, "length": 9000})
+        group = AlignmentGroup(file_ids={"left": 1, "right": 2}, base_video=VideoStreamRef("left", 0, 0, None),
+                               files_details=details)
+        match = _global_linear_matching([(0, 0), (5960, 5960)])
+        with patch.object(aligner, "_pair_match", return_value=match), \
+             patch.object(video_utils, "get_video_duration", side_effect=AssertionError("unexpected probe")), \
+             self.assertLogs(aligner.logger, "INFO") as logs:
+            with self.assertRaisesRegex(RuntimeError, "base video duration"):
+                aligner._align_source(group, "right", consumer="audio")
+            self.assertNotIn("right", group.aligned_sources)
+            group.base_duration_ms = 6000
+            aligner._align_source(group, "right", consumer="audio")
+        self.assertEqual("\n".join(logs.output).count("duration unknown"), 2)
+        self.assertIs(group.aligned_sources["right"], match)
+
+    def test_unknown_final_image_extent_and_competing_sequence_are_explicit(self):
+        pairs = [(120, 0), (4120, 4000)]
+        region = Region(
+            Edge(pairs[0], pairs[0], "observed", pairs[0]),
+            Edge((None, 4040), pairs[1], "unresolved", pairs[1]),
+            tuple(pairs), -120,
+        )
+        evidence = RegionalMapping((region,), (), Clock(1, (-120,), 0, None), (), None)
+        match = _global_linear_matching(pairs)._replace(regional=evidence)
+        logger = logging.getLogger("test.coverage")
+        with self.assertLogs(logger) as logs:
+            debug_routines.log_coverage(logger, match, None, 4040, 1, 2)
+        self.assertIn("at least 4000 ms shared (duration unknown)", logs.output[0])
+        self.assertIn("4040 ms shared of 4040 ms", logs.output[0])
+
+        match = match._replace(
+            discovery=Discovery((tuple(pairs),), ((120, 6000), (4120, 10000))),
+            regional=RegionalMapping((region,), (), evidence.clock, (), "competing ordered correspondences"),
+        )
+        with self.assertLogs(logger) as logs:
+            debug_routines.log_coverage(logger, match, 4160, 10040, 1, 2)
+        self.assertIn("competing ordered correspondences", logs.output[0])
+        self.assertIn("(120, 6000)", logs.output[0])
+        self.assertNotIn("4040 ms shared", logs.output[0])
+
     def test_mapping_to_video_measures_rebased_frame_times(self):
         aligner = self._make_source_aligner()
         fake_info = {"streams": [{"codec_type": "video", "index": 0, "start_time": "0.500"}]}
@@ -242,6 +332,25 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
             )
 
         self.assertIsNone(effective_fps)
+
+    def test_shared_origin_is_not_quantized_to_the_frame_grid(self):
+        aligner = self._make_source_aligner()
+        base = VideoStreamRef("/tmp/base.mkv", 0, 0, None)
+        source = VideoStreamRef("/tmp/source.mkv", 0, 0, None)
+        frames = {0: {"frame_id": 0}, 9960: {"frame_id": 249}}
+        matching = _global_linear_matching([(0, 0), (9960, 9960)])._replace(
+            lhs_all_frames=frames, rhs_all_frames=frames,
+        )
+
+        def probe(path, **_kwargs):
+            return {"streams": [{
+                "index": 0, "codec_type": "video", "duration": "10",
+                "start_time": "3.123" if path == base.path else "3.138",
+            }]}
+
+        with patch.object(video_utils, "get_video_full_info", side_effect=probe):
+            plan = aligner._plan_audio(base, source, matching)
+        self.assertEqual(plan.unscaled_shift_ms, -15)
 
     def test_video_to_audio_timeline_accounts_for_rebased_video_and_delayed_audio(self):
         aligner = self._make_source_aligner()
@@ -459,7 +568,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
 
     @parameterized.expand([
         ("global", MappingRelation.GLOBAL_LINEAR),
-        ("generic", MappingRelation.GENERIC),
+        ("unresolved", MappingRelation.UNRESOLVED),
     ])
     def test_align_source_rejects_unsupported_pts_step(self, _case, relation):
         aligner = self._make_source_aligner()
@@ -659,7 +768,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
         source_video = VideoStreamRef("/tmp/source.mkv", 0, 0, None)
         source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
         plan = audio_strategy.AudioPlan(
-            AudioStrategy.SUBSEGMENT,
+            AudioStrategy.GLOBAL_TIME_SCALE,
             [(0, 0), (30000, 30100), (60000, 60900)],
         )
 
@@ -681,76 +790,10 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
                 fill_gaps_from_base=False,
             )
 
-        self.assertEqual(request.strategy, AudioStrategy.SUBSEGMENT)
-        self.assertEqual(request.segment_count, audio_strategy.SUBSEGMENT_COUNT)
+        self.assertEqual(request.strategy, AudioStrategy.GLOBAL_TIME_SCALE)
         self.assertEqual(request.unscaled_shift_ms, 0)
         self.assertEqual(request.mapping, tuple(plan.mapping))
         self.assertEqual(request.target_interval, TimelineInterval(0, 60000))
-
-    def test_subsegment_audio_patch_preserves_selected_stream_identity(self):
-        aligner = self._make_source_aligner()
-        base_video = VideoStreamRef("/tmp/base.mkv", 0, 0, None)
-        base_audio = AudioStreamRef("/tmp/base.mkv", 3, 3, "eng")
-        source_video = VideoStreamRef("/tmp/source.mkv", 0, 0, None)
-        source_audio = AudioStreamRef("/tmp/source.mkv", 2, 2, "pol")
-        mapping = [(0, 0), (60000, 60000)]
-        group = AlignmentGroup(
-            file_ids={base_video.path: 1, source_audio.path: 2},
-            base_video=base_video,
-            base_audio=base_audio,
-            base_duration_ms=60000,
-            base_audio_end_ms=60000,
-            files_details=_video_details(source_video.path),
-        )
-        group.aligned_sources[source_audio.path] = SegmentsMappingResult(
-            mapping=mapping,
-            lhs_all_frames={},
-            rhs_all_frames={},
-            relation=MappingRelation.GENERIC,
-            lhs_fps=24.0,
-            rhs_fps=24.0,
-        )
-
-        def fake_request(
-            _wd,
-            received_base_video,
-            received_source_video,
-            received_source_audio,
-            received_base_audio,
-            output_path,
-            plan,
-            _base_duration,
-            **_kwargs,
-        ):
-            self.assertEqual(plan.strategy, AudioStrategy.SUBSEGMENT)
-            self.assertEqual(received_base_video, base_video)
-            self.assertEqual(received_source_video, source_video)
-            self.assertEqual(received_source_audio, source_audio)
-            self.assertEqual(received_base_audio, base_audio)
-            return Mock(source_audio=received_source_audio, output_path=output_path)
-
-        def fake_execute(request):
-            return AudioPatchResult(
-                AudioStreamRef(request.output_path, 0, 0, request.source_audio.language),
-                125,
-                59875,
-                "subsegment-atempo (1 segments)",
-            )
-
-        with patch.object(
-                 aligner,
-                 "_plan_audio",
-                 return_value=audio_strategy.AudioPlan(AudioStrategy.SUBSEGMENT, mapping),
-             ), \
-             patch.object(aligner, "_create_audio_patch_request", side_effect=fake_request), \
-             patch.object(aligner.audio_patcher, "execute", side_effect=fake_execute):
-            patched = aligner.patch_audio(group, source_audio)
-
-        self.assertEqual(patched.stream.mkvmerge_track_id, 0)
-        self.assertEqual(patched.stream.ffprobe_stream_index, 0)
-        self.assertEqual(patched.stream.language, "pol")
-        self.assertEqual(patched.timeline_start_ms, 125)
-        self.assertEqual(patched.duration_ms, 59875)
 
     @staticmethod
     def _execute_global_time_scale(
@@ -846,6 +889,8 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
                  patch.object(aligner.timeline, 'decoded_audio_duration_ms',
                               side_effect=lambda path, _index: fake_get_duration(path)), \
+                 patch.object(aligner.timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
+                 patch.object(aligner.timeline, "_publish_flac"), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 returned_sync_offset = self._execute_global_time_scale(
                     aligner, wd, VideoStreamRef("/base.mkv", 0, 0, None),
@@ -887,7 +932,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
         self.assertLess(trim_call.index("-i"), trim_call.index("-filter:a"))
         trim_filter = trim_call[trim_call.index("-filter:a") + 1]
         self.assertIn(
-            f"atrim=start=0.000000:end={(seg2_end - audio_start_ms) / 1000:.6f}",
+            f"atrim=start_sample=0:end_sample={(seg2_end - audio_start_ms) * 48}",
             trim_filter,
         )
         self.assertIn("asetpts=PTS-STARTPTS", trim_filter)
@@ -925,6 +970,8 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
                  patch.object(aligner.timeline, 'decoded_audio_duration_ms',
                               side_effect=lambda path, _index: fake_get_duration(path)), \
+                 patch.object(aligner.timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
+                 patch.object(aligner.timeline, "_publish_flac"), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 sync = self._execute_global_time_scale(
                     aligner, wd, VideoStreamRef("/base.mkv", 0, 0, None),
@@ -966,6 +1013,8 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
                               side_effect=lambda t, a, **kw: _FAKE_PROCESS_OK), \
                  patch.object(process_utils, 'raise_on_error', lambda r: None), \
                  patch.object(video_utils, 'get_video_duration', side_effect=fake_get_duration), \
+                 patch.object(aligner.timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
+                 patch.object(aligner.timeline, "_publish_flac"), \
                  patch.object(video_utils, 'get_video_full_info', return_value=fake_full_info):
                 with self.assertRaises(RuntimeError, msg="Should raise on start offset in fill-audio-gaps mode") as ctx:
                     self._execute_global_time_scale(

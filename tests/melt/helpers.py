@@ -4,6 +4,7 @@ import os
 import tempfile
 import types
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from functools import partial
 from itertools import permutations
 from pathlib import Path
@@ -26,6 +27,37 @@ from twotone.tools.melt.track_timeline import TrackTimeline
 from twotone.tools.tool import ToolRuntimeContext
 from twotone.tools.utils import generic_utils, media_analysis, video_utils
 from twotone.tools.utils.files_utils import Workspace
+
+
+@dataclass(frozen=True)
+class _PanAndScanSegment:
+    """One spliced clip of the pan & scan fixture.
+
+    ``pan_position`` places the pan & scan window across the free width
+    (0 = left edge, 1 = right edge); ``None`` pans it from left to right
+    during the clip.
+    """
+
+    video: str
+    start: float
+    duration: float
+    pan_position: float | None
+
+
+_PAN_AND_SCAN_FPS = 25
+_ULTRA_WIDE_HEIGHT = 656
+# The window covers ~47% of the ultra-wide width at full height.
+_PAN_AND_SCAN_WIDTH = 902
+_PAN_AND_SCAN_SEGMENTS = (
+    _PanAndScanSegment("Atoms - 8579.mp4", 0.0, 6.0, 0.0),
+    _PanAndScanSegment("big_buck_bunny_720p_10mb.mp4", 12.0, 10.0, 0.5),
+    _PanAndScanSegment("Frog - 113403.mp4", 0.0, 6.0, 1.0),
+    _PanAndScanSegment("sea-waves-crashing-on-beach-shore-4793288.mp4", 0.0, 6.0, 0.8),
+    _PanAndScanSegment("Woman - 58142.mp4", 0.0, 6.0, None),
+    _PanAndScanSegment("big_buck_bunny_720p_10mb.mp4", 30.0, 10.0, 0.65),
+    _PanAndScanSegment("10189155-hd_1920_1080_25fps.mp4", 0.0, 6.0, 0.5),
+    _PanAndScanSegment("Grass - 66810.mp4", 0.0, 6.0, 0.15),
+)
 
 
 def normalize(obj):
@@ -385,6 +417,19 @@ class MeltTestBase(TwoToneTestCase):
         gi3_wo3 = str(file_cache.get_or_generate("pm_gi3_wo3", V, "mp4", gen_gi3_wo3))
         ai3d_swo3 = str(file_cache.get_or_generate("pm_ai3d_swo3", V, "mp4", gen_ai3d_swo3))
 
+        # --- Pan & scan: one ultra-wide master and a narrow window of it ---
+
+        def gen_ultra_wide(out: Path):
+            with tempfile.TemporaryDirectory() as td:
+                self._splice_ultra_wide(_PAN_AND_SCAN_SEGMENTS, str(out), tmp_dir=td)
+
+        ultra_wide = str(file_cache.get_or_generate("pm_ultra_wide", V, "mp4", gen_ultra_wide))
+
+        def gen_pan_and_scan(out: Path):
+            self._pan_and_scan(ultra_wide, _PAN_AND_SCAN_SEGMENTS, str(out))
+
+        pan_and_scan = str(file_cache.get_or_generate("pm_pan_and_scan", V, "mp4", gen_pan_and_scan))
+
         # Expose as fixture pairs: (file_a, file_b) per test scenario
         self.bbb = bbb
         self.edge_fixtures = {
@@ -398,9 +443,79 @@ class MeltTestBase(TwoToneTestCase):
             "diff_outro":        (bbb_wo3, deg103_atoms_o3),
             "diff_both":         (gi3_wo3, ai3d_swo3),
             "open_matte":        (bbb_t10, ws_deg103),
+            "pan_and_scan":      (ultra_wide, pan_and_scan),
         }
 
     # ---- Private helpers for edge-case fixture generation ----
+
+    def _splice_ultra_wide(
+        self,
+        segments: tuple["_PanAndScanSegment", ...],
+        output_path: str,
+        tmp_dir: str,
+    ) -> str:
+        """Splice sample clips into one ultra-wide (~2.93:1) master.
+
+        Every clip is brought to 1920x1080 at 25 fps and cropped to its
+        central 1920x656 band, the picture geometry of a Cinerama
+        "smilebox" Blu-ray.
+        """
+        parts = []
+        for index, segment in enumerate(segments):
+            part = os.path.join(tmp_dir, f"ultra_wide_{index}.mkv")
+            run_ffmpeg([
+                "-y", "-ss", str(segment.start), "-t", str(segment.duration),
+                "-i", get_video(segment.video),
+                "-vf", (
+                    f"fps={_PAN_AND_SCAN_FPS},scale=1920:1080,setsar=1,"
+                    f"crop=1920:{_ULTRA_WIDE_HEIGHT}"
+                ),
+                "-an", "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p",
+                part,
+            ], expected_path=part)
+            parts.append(part)
+        filelist = os.path.join(tmp_dir, "ultra_wide_parts.txt")
+        with open(filelist, "w", encoding="utf-8") as f:
+            for part in parts:
+                f.write(f"file '{part}'\n")
+        run_ffmpeg(["-y", "-f", "concat", "-safe", "0", "-i", filelist, "-c", "copy", output_path],
+                   expected_path=output_path)
+        return output_path
+
+    def _pan_and_scan(
+        self,
+        input_path: str,
+        segments: tuple["_PanAndScanSegment", ...],
+        output_path: str,
+    ) -> str:
+        """Cut a full-height pan & scan window out of an ultra-wide master.
+
+        The window spans ~47% of the master's width, like a 4:3 TV
+        transfer of a Cinerama film.  Its horizontal position follows
+        *segments*: it jumps between shots and one shot pans across the
+        whole picture.  The result is downscaled and lower quality.
+        """
+        x_expression = "0"
+        end = sum(segment.duration for segment in segments)
+        for segment in reversed(segments):
+            end -= segment.duration
+            if segment.pan_position is None:
+                position = f"(t-{end})/{segment.duration}"
+            else:
+                position = str(segment.pan_position)
+            x_expression = f"if(lt(t,{end + segment.duration}),(iw-ow)*{position},{x_expression})"
+        run_ffmpeg([
+            "-y", "-i", input_path,
+            "-vf", (
+                f"crop=w={_PAN_AND_SCAN_WIDTH}:h=ih:x='{x_expression}':y=0,"
+                "scale=704:512,setsar=1"
+            ),
+            "-an", "-c:v", "libx264", "-crf", "28", "-preset", "veryfast",
+            "-pix_fmt", "yuv420p",
+            output_path,
+        ], expected_path=output_path)
+        return output_path
 
     def _prepend_black(self, input_path: str, output_path: str, black_seconds: float, tmp_dir: str | None = None) -> str:
         """Prepend *black_seconds* of black video+silence before *input_path*."""

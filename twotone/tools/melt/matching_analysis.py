@@ -1,11 +1,13 @@
 """Pure calculations over matched video timestamps and frame coordinates."""
 
 import logging
+from collections.abc import Sequence
 from typing import NamedTuple, TypedDict
 
 import numpy as np
 from sklearn.linear_model import LinearRegression, RANSACRegressor
 
+from . import video_timeline
 from .melt_common import FramesInfo
 
 MAX_BOUNDARY_ERROR_FRAMES = 2
@@ -13,7 +15,6 @@ MAX_RELATIVE_RATIO_ERROR = 0.05
 MAX_GAP_TIME_DEFICIT_MS = 2000
 MAX_GAP_TIME_DEFICIT_RATIO = 0.02
 MAX_GLOBAL_LINEAR_STEP_ERROR_FRAMES = 2.0
-MAX_LINEAR_RESIDUAL_MS = 1000
 
 
 class Discontinuity(NamedTuple):
@@ -99,6 +100,10 @@ def snap_to_nearest_frame(keys: list[int], target: int) -> int:
     return min(candidates, key=lambda key: abs(key - target))
 
 
+def _compensating(frame_errors: tuple[float, ...], tolerance: float) -> bool:
+    return min(frame_errors) < 0 < max(frame_errors) and abs(sum(frame_errors)) <= tolerance
+
+
 def describe_discontinuity_regions(
     groups: list[DiscontinuityGroup],
     lhs_all_frames: FramesInfo,
@@ -133,13 +138,27 @@ def describe_discontinuity_regions(
             rhs_frame_range=(step_frame_ranges[0][2], step_frame_ranges[-1][3]),
             step_frame_ranges=step_frame_ranges,
             frame_errors=frame_errors,
-            compensating=(
-                len(group) > 1
-                and min(frame_errors) < 0 < max(frame_errors)
-                and abs(sum(frame_errors)) <= compensation_tolerance_frames
-            ),
+            compensating=_compensating(frame_errors, compensation_tolerance_frames),
         ))
     return tuple(descriptions)
+
+
+def timestamp_predictor(pairs: Sequence[tuple[float, float]]) -> tuple[float, float] | None:
+    """Robust timestamp prediction from observations, independent of declared rates."""
+    observed_pairs = np.asarray(pairs, dtype=float)
+    pair_slopes = [
+        (rhs2 - rhs1) / (lhs2 - lhs1)
+        for index, (lhs1, rhs1) in enumerate(observed_pairs)
+        for lhs2, rhs2 in observed_pairs[index + 1:]
+        if lhs2 != lhs1
+    ]
+    if not pair_slopes:
+        return None
+    slope = float(np.median(pair_slopes))
+    intercept = float(np.median(
+        observed_pairs[:, 1] - slope * observed_pairs[:, 0]
+    ))
+    return slope, intercept
 
 
 def calculate_ratio(pairs: list[tuple[int, int]]) -> float:
@@ -153,35 +172,40 @@ def calculate_ratio(pairs: list[tuple[int, int]]) -> float:
     return float(np.median(ratios))
 
 
-def timeline_frame_ids(frames: FramesInfo, fps: float) -> dict[int, int]:
-    """Map timestamps to decode ordinals augmented with empty timeline slots.
+def drop_crossing_pairs(
+    pairs: list[tuple[int, int]],
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Split *pairs* into an order-preserving mapping and the dropped matches.
 
-    A nominal FPS can be slightly inaccurate, so using ``timestamp * fps``
-    as an absolute coordinate accumulates a false drift across long videos.
-    Instead, retain decoder ordinals and infer empty presentation slots from
-    local PTS gaps. A slot difference alone cannot establish a timing
-    discontinuity; that requires observed timestamp evidence.
+    Shared content keeps its order in both videos, and neither a cut nor an
+    insertion reverses it, so two matches whose order differs between the
+    timelines cannot both be true.  Of each such pair the match farther from
+    the line through all matches (median step ratio, median offset) is
+    dropped.
     """
-    timestamps = sorted(frames)
-    if not timestamps:
-        return {}
+    result = sorted(pairs)
+    dropped: list[tuple[int, int]] = []
+    if len(result) < 2:
+        return result, dropped
 
-    first_timestamp = timestamps[0]
-    coordinate = int(frames[first_timestamp]["frame_id"])
-    result = {first_timestamp: coordinate}
-    previous_timestamp = first_timestamp
-    previous_decode_id = coordinate
+    ratio = calculate_ratio(result)
+    if not np.isfinite(ratio) or ratio <= 0:
+        return result, dropped
+    intercept = float(np.median([rhs - lhs / ratio for lhs, rhs in result]))
 
-    for timestamp in timestamps[1:]:
-        decode_id = int(frames[timestamp]["frame_id"])
-        decode_advance = max(1, decode_id - previous_decode_id)
-        timeline_advance = max(1, round((timestamp - previous_timestamp) * fps / 1000))
-        coordinate += max(decode_advance, timeline_advance)
-        result[timestamp] = coordinate
-        previous_timestamp = timestamp
-        previous_decode_id = decode_id
+    def residual(pair: tuple[int, int]) -> float:
+        return abs(pair[1] - (pair[0] / ratio + intercept))
 
-    return result
+    index = 0
+    while index + 1 < len(result):
+        first, second = result[index], result[index + 1]
+        if second[0] > first[0] and second[1] > first[1]:
+            index += 1
+            continue
+        drop_index = index if residual(first) > residual(second) else index + 1
+        dropped.append(result.pop(drop_index))
+        index = max(0, index - 1)
+    return result, dropped
 
 
 def is_ratio_acceptable(ratio: float, perfect_ratio: float) -> bool:
@@ -238,8 +262,8 @@ def classify_global_linear_discontinuities(
     if len(pairs) < 2 or frame_slope <= 0 or lhs_fps <= 0 or rhs_fps <= 0:
         return GlobalLinearDiscontinuityReport([], [])
 
-    lhs_ids = timeline_frame_ids(lhs_all_frames, lhs_fps)
-    rhs_ids = timeline_frame_ids(rhs_all_frames, rhs_fps)
+    lhs_ids = video_timeline.presentation_coordinates(lhs_all_frames, lhs_fps)
+    rhs_ids = video_timeline.presentation_coordinates(rhs_all_frames, rhs_fps)
     try:
         frame_pairs = [(lhs_ids[lhs_ts], rhs_ids[rhs_ts]) for lhs_ts, rhs_ts in pairs]
         decoded_frame_pairs = [
@@ -353,28 +377,6 @@ def find_global_linear_content_discontinuities(
     return sorted(gaps.values())
 
 
-def linear_mapping_slope(pairs: list[tuple[int, int]]) -> float | None:
-    """Return the endpoint slope when every pair lies close to that line."""
-    if len(pairs) < 2:
-        return None
-
-    first_lhs, first_rhs = pairs[0]
-    last_lhs, last_rhs = pairs[-1]
-    lhs_span = last_lhs - first_lhs
-    if lhs_span <= 0:
-        return None
-
-    slope = (last_rhs - first_rhs) / lhs_span
-    if slope <= 0:
-        return None
-
-    for lhs_time, rhs_time in pairs[1:-1]:
-        predicted_rhs = first_rhs + (lhs_time - first_lhs) * slope
-        if abs(predicted_rhs - rhs_time) > MAX_LINEAR_RESIDUAL_MS:
-            return None
-    return slope
-
-
 def coverage_summary(
     mappings: list[tuple[int, int]],
     lhs_duration_ms: int,
@@ -481,20 +483,21 @@ def fit_linear_drift(
     max_p95_residual_frames: float,
     max_outlier_ratio: float,
     min_span_frames: int,
-    logger: logging.Logger,
-) -> tuple[float, float] | None:
-    """Fit a near-identity or nominal-FPS drift line with RANSAC."""
-    if len(lhs_frame_ids) < 4:
-        return None
+) -> tuple[float, float] | str:
+    """Fit a near-identity or nominal-FPS drift line with RANSAC.
+
+    Returns ``(slope, intercept)``, or why the pairs do not support one line.
+    """
+    pair_count = len(lhs_frame_ids)
+    if pair_count < 4:
+        return f"only {pair_count} matched pair(s); one line needs at least 4"
 
     lhs_span = float(np.max(lhs_frame_ids) - np.min(lhs_frame_ids))
     if lhs_span < min_span_frames:
-        logger.debug(
-            "Linear-drift check: matched frame span %.0f is below %d frames — skipping",
-            lhs_span,
-            min_span_frames,
+        return (
+            f"the matched pairs span only {lhs_span:.0f} frames; "
+            f"one line needs at least {min_span_frames}"
         )
-        return None
 
     ransac = RANSACRegressor(
         LinearRegression(),
@@ -504,25 +507,18 @@ def fit_linear_drift(
     ransac.fit(lhs_frame_ids.reshape(-1, 1), rhs_frame_ids)
     inliers = ransac.inlier_mask_
     if inliers is None:
-        inliers = np.ones(len(lhs_frame_ids), dtype=bool)
+        inliers = np.ones(pair_count, dtype=bool)
 
     inlier_count = int(np.sum(inliers))
     if inlier_count < 4:
-        logger.debug(
-            "Linear-drift check: only %d/%d pairs fit the model — skipping",
-            inlier_count,
-            len(lhs_frame_ids),
-        )
-        return None
+        return f"only {inlier_count} of {pair_count} matched pairs lie on one line"
 
-    outlier_ratio = 1.0 - inlier_count / len(lhs_frame_ids)
+    outlier_ratio = 1.0 - inlier_count / pair_count
     if outlier_ratio > max_outlier_ratio:
-        logger.debug(
-            "Linear-drift check: outlier ratio %.1f%% exceeds %.1f%% — skipping",
-            outlier_ratio * 100,
-            max_outlier_ratio * 100,
+        return (
+            f"{outlier_ratio:.0%} of {pair_count} matched pairs lie off the best "
+            f"line (limit {max_outlier_ratio:.0%})"
         )
-        return None
 
     model = LinearRegression()
     model.fit(lhs_frame_ids[inliers].reshape(-1, 1), rhs_frame_ids[inliers])
@@ -530,32 +526,26 @@ def fit_linear_drift(
     intercept = float(model.intercept_)
 
     if slope <= 0:
-        logger.debug("Linear-drift check: non-positive slope %.6f — skipping", slope)
-        return None
+        return f"the best line has a non-positive frame slope {slope:.6f}"
 
     nominal_fps_ratio = rhs_fps / lhs_fps if lhs_fps else 1.0
     slope_delta = min(abs(slope / anchor - 1.0) for anchor in (1.0, nominal_fps_ratio))
     if slope_delta > max_slope_delta:
-        logger.debug(
-            "Linear-drift check: slope=%.6f differs from both 1.0 and the fps ratio "
-            "%.6f by more than %.6f — skipping",
-            slope,
-            nominal_fps_ratio,
-            max_slope_delta,
+        return (
+            f"the best line's frame slope {slope:.6f} differs from both 1 and the "
+            f"frame-rate ratio {nominal_fps_ratio:.6f} by more than {max_slope_delta:.0%}"
         )
-        return None
 
     predicted_rhs = model.predict(lhs_frame_ids[inliers].reshape(-1, 1))
     residuals = np.abs(rhs_frame_ids[inliers] - predicted_rhs)
     median_residual = float(np.median(residuals))
     p95_residual = float(np.percentile(residuals, 95))
     if median_residual > max_median_residual_frames or p95_residual > max_p95_residual_frames:
-        logger.debug(
-            "Linear-drift check: residuals too high (median=%.2f, p95=%.2f) — skipping",
-            median_residual,
-            p95_residual,
+        return (
+            f"the matched pairs deviate from the best line by {median_residual:.2f} "
+            f"(median) / {p95_residual:.2f} (95th percentile) frames; limits "
+            f"{max_median_residual_frames:g} / {max_p95_residual_frames:g}"
         )
-        return None
 
     return (slope, intercept)
 
@@ -572,8 +562,8 @@ def relation_diagnostics(
     if len(matching_pairs) < 2:
         return RelationDiagnostics(expected_ratio, len(matching_pairs), True)
 
-    lhs_coordinates = timeline_frame_ids(lhs_all_frames, lhs_fps)
-    rhs_coordinates = timeline_frame_ids(rhs_all_frames, rhs_fps)
+    lhs_coordinates = video_timeline.presentation_coordinates(lhs_all_frames, lhs_fps)
+    rhs_coordinates = video_timeline.presentation_coordinates(rhs_all_frames, rhs_fps)
     try:
         lhs_frame_ids = np.array(
             [lhs_coordinates[lhs] for lhs, _ in matching_pairs],
@@ -627,18 +617,23 @@ def temporary_frame_offset_excursion(
     group: DiscontinuityGroup,
     lhs_all_frames: FramesInfo,
     rhs_all_frames: FramesInfo,
+    *,
+    rhs_fps: float,
 ) -> tuple[int, int] | None:
     """Return the temporary shift and outer offset for one restored jump.
 
-    A two-step group whose outer anchors share one frame offset describes a
+    Opposing steps whose outer anchors share one frame offset describe a
     local shift that returns at the next anchor.  Any other group is not a
     temporary excursion.
     """
     if len(group) != 2:
         return None
 
-    lhs_from, lhs_middle, rhs_from, rhs_middle, _ = group[0]
-    _, lhs_to, _, rhs_to, _ = group[1]
+    lhs_from, lhs_middle, rhs_from, rhs_middle, first = group[0]
+    _, lhs_to, _, rhs_to, second = group[1]
+    errors = first * rhs_fps / 1000, second * rhs_fps / 1000
+    if not _compensating(errors, MAX_GLOBAL_LINEAR_STEP_ERROR_FRAMES):
+        return None
     lhs_frame_from = int(lhs_all_frames[lhs_from]["frame_id"])
     lhs_frame_middle = int(lhs_all_frames[lhs_middle]["frame_id"])
     lhs_frame_to = int(lhs_all_frames[lhs_to]["frame_id"])

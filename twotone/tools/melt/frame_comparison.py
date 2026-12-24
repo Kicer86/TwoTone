@@ -3,12 +3,11 @@
 This module owns the representation of one matching side and all operations
 that turn decoded frames into comparison-space images.  Matching and boundary
 algorithms consume these facilities; they do not need to know how images are
-extracted, normalized, cropped, or cached.
+extracted, normalized, or cached.
 """
 
 import logging
 import os
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -17,18 +16,19 @@ import numpy as np
 from tqdm import tqdm
 
 from ..utils import files_utils, generic_utils, image_utils, video_utils
+from . import picture_geometry
 from .melt_common import FrameInfo, FramesInfo
-from .phash_cache import PhashCache
+from .phash_cache import PhashCache, WINDOW_SCALES
 
 
 # The adaptive pHash cutoff (median + 2*std of matched pairs) collapses to zero
 # for pixel-perfect pairs.  Neighbour comparisons must still tolerate ordinary
 # transfer and frame-selection noise.
 MIN_PHASH_CUTOFF = 16
-# Boundary-gap samples add prediction jitter and extrapolated-crop noise.  In
-# the normalized shared-crop space, real degraded/cross-geometry fixtures reach
-# ~74/~62 bits while divergent intros remain >=122; 96 preserves useful margin
-# on both sides and matched pairs may still raise it adaptively.
+# Boundary-gap samples add prediction jitter to ordinary transfer noise.  The
+# floor keeps degraded and differently framed transfers of one picture
+# verifiable. Above this distance even unrelated crops often pass, so
+# require independent geometry instead of relaxing the hash check.
 MIN_BOUNDARY_GAP_PHASH_CUTOFF = 96
 # Frames above this entropy contain enough texture for dependable pHash/ORB.
 RICH_FRAME_ENTROPY = 3.5
@@ -39,6 +39,8 @@ BLACK_FRAME_ENTROPY = 2.0
 # Extracted frames are downscaled to this width (keeping aspect ratio) before
 # normalization; every matching stage shares the same source resolution.
 EXTRACTION_SCALE = (960, -2)
+# Comparison-space images have this height and their display aspect ratio.
+NORMALIZED_HEIGHT = 256
 
 
 @dataclass
@@ -49,10 +51,12 @@ class MatchingSide:
     label: str
     fps: float
     duration_ms: int | None
+    # Width/height of the displayed picture (sample aspect ratio applied);
+    # ``None`` when the probe does not report the frame size.
+    display_aspect: float | None
     all_dir: str
     boundary_dir: str
     normalized_dir: str
-    normalized_cropped_dir: str
     boundary_comparison_dir: str
     all_frames: FramesInfo = field(default_factory=dict)
     # Comparison-space images keyed like ``all_frames``; filled as frames are
@@ -67,16 +71,18 @@ class MatchingSide:
         fps: float,
         duration_ms: int | None,
         working_dir: str,
+        *,
+        display_aspect: float | None = None,
     ) -> "MatchingSide":
         return cls(
             path=path,
             label=label,
             fps=fps,
             duration_ms=duration_ms,
+            display_aspect=display_aspect,
             all_dir=os.path.join(working_dir, "all"),
             boundary_dir=os.path.join(working_dir, "boundary"),
             normalized_dir=os.path.join(working_dir, "norm"),
-            normalized_cropped_dir=os.path.join(working_dir, "norm_cropped"),
             boundary_comparison_dir=os.path.join(working_dir, "boundary_cmp"),
         )
 
@@ -85,17 +91,15 @@ class MatchingSide:
             self.all_dir,
             self.boundary_dir,
             self.normalized_dir,
-            self.normalized_cropped_dir,
             self.boundary_comparison_dir,
         )
 
 
 @dataclass
 class VerifySide:
-    """One video's crop geometry and image cache for boundary-gap verification."""
+    """One video's comparison-image cache for boundary-gap verification."""
 
     source: MatchingSide
-    crop_fn: Callable[[int], tuple[int, int, int, int]] | None
     comparison_cache: dict[int, str | None] = field(default_factory=dict)
 
 
@@ -107,6 +111,8 @@ class BoundaryVerifyContext:
     rhs: VerifySide
     phash: PhashCache
     cutoff: float
+    verified_overlaps: set[tuple[int, int]] = field(default_factory=set)
+    check_overlap: bool = False
 
 
 def extracted_path(info: FrameInfo) -> str:
@@ -145,8 +151,13 @@ def assert_frames_extracted(frames: FramesInfo, context: str = "") -> None:
             )
 
 
-def normalize_image(src_path: str, dst_path: str) -> None:
-    """Bring one frame into the grayscale, border-cropped comparison space."""
+def normalize_image(src_path: str, dst_path: str, display_aspect: float | None) -> None:
+    """Bring one frame into the grayscale, border-cropped comparison space.
+
+    The image keeps the picture geometry it is displayed with
+    (*display_aspect*, or its stored shape when unknown), so frames of two
+    differently framed transfers can be compared window by window.
+    """
     image = cv.imread(src_path, cv.IMREAD_GRAYSCALE)
     if image is None:
         raise RuntimeError(f"Failed to read frame from {src_path}")
@@ -154,23 +165,10 @@ def normalize_image(src_path: str, dst_path: str) -> None:
     dx = int(width * 0.05)
     dy = int(height * 0.05)
     image = image[dy:height - dy, dx:width - dx]
-    image = cv.resize(image, (256, 256), interpolation=cv.INTER_AREA)
+    aspect = display_aspect if display_aspect is not None else image.shape[1] / image.shape[0]
+    size = (max(1, round(NORMALIZED_HEIGHT * aspect)), NORMALIZED_HEIGHT)
+    image = cv.resize(image, size, interpolation=cv.INTER_AREA)
     cv.imwrite(dst_path, image)
-
-
-def crop_image(
-    src_path: str,
-    dst_path: str,
-    rect: tuple[int, int, int, int],
-) -> None:
-    """Crop one comparison-space frame to *rect* and rescale to 128x128."""
-    image = cv.imread(src_path, cv.IMREAD_GRAYSCALE)
-    if image is None:
-        raise RuntimeError(f"Failed to read frame from {src_path}")
-    x, y, width, height = rect
-    cropped = image[y:y + height, x:x + width]
-    cropped = cv.resize(cropped, (128, 128))
-    cv.imwrite(dst_path, cropped)
 
 
 def is_rich(frame_path: str) -> bool:
@@ -194,123 +192,6 @@ def frames_for_timestamps(
         for timestamp, info in frames.items()
         if timestamp in timestamps
     }
-
-
-def compute_overlap(
-    lhs_image: cv.typing.MatLike,
-    rhs_image: cv.typing.MatLike,
-    transform,
-) -> tuple[int, int, int, int]:
-    assert len(lhs_image.shape) == 2
-    assert len(rhs_image.shape) == 2
-
-    warped_rhs = cv.warpPerspective(
-        rhs_image,
-        transform,
-        (lhs_image.shape[1], lhs_image.shape[0]),
-    )
-    lhs_mask = (lhs_image > 0).astype(np.uint8)
-    rhs_mask = (warped_rhs > 0).astype(np.uint8)
-    x, y, width, height = cv.boundingRect(cv.bitwise_and(lhs_mask, rhs_mask))
-    return x, y, width, height
-
-
-def interpolate_crop_rects(
-    timestamps_list: list[int],
-    rects_list: list[tuple[int, int, int, int]],
-) -> Callable[[int], tuple[int, int, int, int]]:
-    timestamps = np.array(timestamps_list)
-    rects = np.array(rects_list)
-
-    def interpolate(timestamp: int) -> tuple[int, int, int, int]:
-        if timestamp <= timestamps[0]:
-            values = rects[0]
-        elif timestamp >= timestamps[-1]:
-            values = rects[-1]
-        else:
-            values = np.array([
-                np.interp(timestamp, timestamps, rects[:, index])
-                for index in range(4)
-            ])
-        return tuple(int(round(value)) for value in values)  # type: ignore[return-value]
-
-    return interpolate
-
-
-def find_interpolated_crop(
-    pairs: list[tuple[int, int]],
-    lhs_frames: FramesInfo,
-    rhs_frames: FramesInfo,
-) -> tuple[
-    Callable[[int], tuple[int, int, int, int]],
-    Callable[[int], tuple[int, int, int, int]],
-] | None:
-    lhs_timestamps: list[int] = []
-    rhs_timestamps: list[int] = []
-    lhs_crops: list[tuple[int, int, int, int]] = []
-    rhs_crops: list[tuple[int, int, int, int]] = []
-
-    for lhs_timestamp, rhs_timestamp in pairs:
-        lhs_image = cv.imread(
-            extracted_path(lhs_frames[lhs_timestamp]),
-            cv.IMREAD_GRAYSCALE,
-        )
-        rhs_image = cv.imread(
-            extracted_path(rhs_frames[rhs_timestamp]),
-            cv.IMREAD_GRAYSCALE,
-        )
-        if lhs_image is None or rhs_image is None:
-            continue
-
-        orb = cv.ORB_create(1000)  # type: ignore[attr-defined]
-        lhs_keypoints, lhs_descriptors = orb.detectAndCompute(lhs_image, None)
-        rhs_keypoints, rhs_descriptors = orb.detectAndCompute(rhs_image, None)
-        if lhs_descriptors is None or rhs_descriptors is None:
-            continue
-
-        matcher = cv.BFMatcher(cv.NORM_HAMMING, crossCheck=True)
-        matches = matcher.match(lhs_descriptors, rhs_descriptors)
-        if len(matches) < 3:
-            continue
-
-        matches = sorted(matches, key=lambda match: match.distance)
-        lhs_points = np.array(
-            [lhs_keypoints[match.queryIdx].pt for match in matches],
-            dtype=np.float32,
-        )
-        rhs_points = np.array(
-            [rhs_keypoints[match.trainIdx].pt for match in matches],
-            dtype=np.float32,
-        )
-        transform, _ = cv.estimateAffinePartial2D(
-            rhs_points,
-            lhs_points,
-            method=cv.RANSAC,
-        )
-        if transform is None:
-            continue
-
-        lhs_overlap = compute_overlap(
-            lhs_image,
-            rhs_image,
-            np.vstack([transform, [0, 0, 1]]),
-        )
-        rhs_overlap = compute_overlap(
-            rhs_image,
-            lhs_image,
-            np.vstack([cv.invertAffineTransform(transform), [0, 0, 1]]),
-        )
-        lhs_timestamps.append(lhs_timestamp)
-        rhs_timestamps.append(rhs_timestamp)
-        lhs_crops.append(lhs_overlap)
-        rhs_crops.append(rhs_overlap)
-
-    if not lhs_timestamps:
-        return None
-    return (
-        interpolate_crop_rects(lhs_timestamps, lhs_crops),
-        interpolate_crop_rects(rhs_timestamps, rhs_crops),
-    )
 
 
 def calculate_cutoff(
@@ -343,10 +224,16 @@ class FrameComparison:
         lhs: MatchingSide,
         rhs: MatchingSide,
     ) -> None:
+        self.verify_geometry = False
         self.interruption = interruption
         self.logger = logger
         self.lhs = lhs
         self.rhs = rhs
+        # One cache serves every comparison of the run: each frame is hashed
+        # once, together with its windows of the other picture geometry.
+        self.phash = PhashCache(aspects=tuple(
+            side.display_aspect for side in (lhs, rhs) if side.display_aspect is not None
+        ))
 
     def extract_frames(
         self,
@@ -373,6 +260,8 @@ class FrameComparison:
         self,
         frames: FramesInfo,
         output_dir: str,
+        *,
+        display_aspect: float | None,
         desc: str = "Normalizing frames",
         prefix: str = "",
     ) -> FramesInfo:
@@ -387,7 +276,7 @@ class FrameComparison:
                 output_dir,
                 prefix + filename + "." + extension,
             )
-            normalize_image(source_path, target_path)
+            normalize_image(source_path, target_path, display_aspect)
             return timestamp, with_path(info, target_path)
 
         with ThreadPoolExecutor() as executor:
@@ -404,45 +293,6 @@ class FrameComparison:
                     progress.update(1)
         return dict(results)
 
-    def apply_crop(
-        self,
-        frames: FramesInfo,
-        output_dir: str,
-        crop_fn: Callable[[int], tuple[int, int, int, int]],
-    ) -> FramesInfo:
-        def process_frame(item: tuple[int, FrameInfo]) -> tuple[int, FrameInfo]:
-            timestamp, info = item
-            self.interruption.check_for_stop()
-            source_path = extracted_path(info)
-            target_path = os.path.join(output_dir, os.path.basename(source_path))
-            crop_image(source_path, target_path, crop_fn(timestamp))
-            return timestamp, with_path(info, target_path)
-
-        with ThreadPoolExecutor() as executor:
-            return dict(executor.map(process_frame, frames.items()))
-
-    def crop_both(
-        self,
-        pairs: list[tuple[int, int]],
-    ) -> tuple[FramesInfo, FramesInfo]:
-        """Crop both sides' normalized frames to the region shared by *pairs*."""
-        lhs_frames = self.lhs.normalized_frames
-        rhs_frames = self.rhs.normalized_frames
-        assert_frames_extracted(lhs_frames, "crop_both(lhs)")
-        assert_frames_extracted(rhs_frames, "crop_both(rhs)")
-        crop_fns = find_interpolated_crop(pairs, lhs_frames, rhs_frames)
-        if crop_fns is None:
-            self.logger.debug(
-                "No usable crop geometry found for any matched pair — "
-                "comparing uncropped frames"
-            )
-            return lhs_frames, rhs_frames
-        lhs_crop_fn, rhs_crop_fn = crop_fns
-        return (
-            self.apply_crop(lhs_frames, self.lhs.normalized_cropped_dir, lhs_crop_fn),
-            self.apply_crop(rhs_frames, self.rhs.normalized_cropped_dir, rhs_crop_fn),
-        )
-
     def build_boundary_verify_context(
         self,
         matching_pairs: list[tuple[int, int]],
@@ -451,24 +301,9 @@ class FrameComparison:
     ) -> BoundaryVerifyContext:
         lhs_normalized_frames = self.lhs.normalized_frames
         rhs_normalized_frames = self.rhs.normalized_frames
-        crop_fns = find_interpolated_crop(
-            matching_pairs,
-            lhs_normalized_frames,
-            rhs_normalized_frames,
-        )
-        if crop_fns is None:
-            self.logger.debug(
-                "Boundary verification: no usable crop geometry found for any "
-                "matched pair — comparing uncropped normalized frames"
-            )
-            lhs_crop_fn = rhs_crop_fn = None
-        else:
-            lhs_crop_fn, rhs_crop_fn = crop_fns
-
-        lhs_side = VerifySide(self.lhs, lhs_crop_fn)
-        rhs_side = VerifySide(self.rhs, rhs_crop_fn)
-
-        phash = PhashCache()
+        lhs_side = VerifySide(self.lhs)
+        rhs_side = VerifySide(self.rhs)
+        phash = self.phash
         lhs_comparison: FramesInfo = {}
         rhs_comparison: FramesInfo = {}
         for lhs_timestamp, rhs_timestamp in matching_pairs:
@@ -500,12 +335,18 @@ class FrameComparison:
             ),
             minimum_cutoff,
         )
+        # A permissive calibration on unrelated full frames must not
+        # enable boundary-only evidence in the interior false-pair check.
+        check_overlap = False
+        if cutoff > MIN_BOUNDARY_GAP_PHASH_CUTOFF:
+            check_overlap = minimum_cutoff == MIN_BOUNDARY_GAP_PHASH_CUTOFF
+            cutoff = minimum_cutoff
         self.logger.debug(
             "Boundary verification cutoff: %.1f (calibrated on %d matched pair(s))",
             cutoff,
             len(usable_pairs),
         )
-        return BoundaryVerifyContext(lhs_side, rhs_side, phash, cutoff)
+        return BoundaryVerifyContext(lhs_side, rhs_side, phash, cutoff, check_overlap=check_overlap)
 
     def comparison_image(
         self,
@@ -523,25 +364,13 @@ class FrameComparison:
         path: str | None = None
         try:
             if normalized_info is not None:
-                normalized_path = normalized_info["path"]
-            elif raw_path is None:
-                normalized_path = None
-            else:
-                normalized_path = os.path.join(
+                path = normalized_info["path"]
+            elif raw_path is not None:
+                path = os.path.join(
                     side.source.boundary_comparison_dir,
                     f"n_{timestamp}.png",
                 )
-                normalize_image(raw_path, normalized_path)
-
-            if normalized_path is not None:
-                if side.crop_fn is None:
-                    path = normalized_path
-                else:
-                    path = os.path.join(
-                        side.source.boundary_comparison_dir,
-                        f"c_{timestamp}.png",
-                    )
-                    crop_image(normalized_path, path, side.crop_fn(timestamp))
+                normalize_image(raw_path, path, side.source.display_aspect)
         except Exception as error:  # pragma: no cover - non-fatal preparation failure
             self.logger.debug(
                 "Comparison image preparation failed for %dms: %s",
@@ -593,7 +422,38 @@ class FrameComparison:
             distance,
             context.cutoff,
         )
-        return distance <= context.cutoff
+        if distance <= context.cutoff:
+            return True
+        # An independently verified overlap can explain a failed whole-frame
+        # comparison on a moving crop. Require the strict scene hash cutoff
+        # on shared pixels, never raise the calibrated boundary cutoff.
+        if self.verify_geometry or context.check_overlap:
+            lhs = cv.imread(lhs_path, cv.IMREAD_GRAYSCALE)
+            rhs = cv.imread(rhs_path, cv.IMREAD_GRAYSCALE)
+            if lhs is not None and rhs is not None:
+                evidence = picture_geometry.compare(
+                    picture_geometry.describe(lhs, "sift"), picture_geometry.describe(rhs, "sift"),
+                )
+                supported = evidence is not None and evidence.distance <= MIN_PHASH_CUTOFF
+                if evidence is None and context.check_overlap and self.verify_geometry:
+                    # A blurred fade may lack keypoints. Require independent
+                    # agreement across a large crop on the geometry-backed
+                    # long-shot path. Never use this for interior vetoes.
+                    supported = self._correlated_crop(lhs, rhs)
+                if supported:
+                    context.verified_overlaps.add((lhs_timestamp, rhs_timestamp))
+                    return True
+        return False
+
+    @staticmethod
+    def _correlated_crop(lhs: np.ndarray, rhs: np.ndarray) -> bool:
+        for image, template in ((lhs, rhs), (rhs, lhs)):
+            for scale in WINDOW_SCALES:
+                size = (round(image.shape[1] * scale), round(image.shape[0] * scale))
+                crop = cv.resize(template, size, interpolation=cv.INTER_AREA)
+                if crop.std() and cv.matchTemplate(image, crop, cv.TM_CCOEFF_NORMED).max() >= 0.95:
+                    return True
+        return False
 
     def prefetch(self, side: MatchingSide, timestamps: list[int]) -> None:
         """Extract the not-yet-extracted frames of *side* at *timestamps*."""
