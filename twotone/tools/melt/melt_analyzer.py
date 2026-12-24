@@ -468,15 +468,7 @@ class MeltAnalyzer:
             file_id = ids[path]
             length = self._pick_primary_video_track(tracks[path]["video"], file_id).get("length")
 
-            if base_length is None or length is None:
-                self.logger.info(
-                    "Video alignment precheck skipped for file #%d -> base "
-                    "video #%d because a video duration is unavailable.",
-                    file_id,
-                    base_file_id,
-                )
-                issue = None
-            elif _is_length_mismatch(base_length, length):
+            if base_length is not None and length is not None and _is_length_mismatch(base_length, length):
                 self.logger.info(
                     "Video alignment required: file #%d -> base video #%d; "
                     "durations differ (%s vs %s).",
@@ -486,29 +478,27 @@ class MeltAnalyzer:
                     generic_utils.ms_to_time(base_length),
                 )
                 issue = f"Video length mismatch between #{file_id} and #{base_file_id} (use --allow-video-timeline-mismatch)."
-            else:
-                if self._videos_have_identical_timeline(
-                    base_path,
-                    path,
-                    base_file_id,
+            elif self._videos_have_identical_timeline(base_path, path, base_file_id, file_id):
+                self.logger.info(
+                    "Video alignment not required: file #%d matches base video #%d at sampled timestamps.",
                     file_id,
-                ):
-                    self.logger.info(
-                        "Video alignment not required: file #%d matches base "
-                        "video #%d at sampled timestamps.",
-                        file_id,
-                        base_file_id,
-                    )
-                    issue = None
+                    base_file_id,
+                )
+                issue = None
+            else:
+                if base_length is None or length is None:
+                    reason = "a video duration is unavailable"
+                    issue = f"Cannot verify timelines of #{file_id} and #{base_file_id} because {reason}"
                 else:
-                    self.logger.info(
-                        "Video alignment required: file #%d -> base video #%d; "
-                        "the equal-duration sample check did not confirm "
-                        "identical timelines.",
-                        file_id,
-                        base_file_id,
-                    )
-                    issue = f"Video content mismatch between #{file_id} and #{base_file_id} (use --allow-video-timeline-mismatch)."
+                    reason = "the equal-duration sample check did not confirm identical timelines"
+                    issue = f"Video content mismatch between #{file_id} and #{base_file_id}"
+                self.logger.info(
+                    "Video alignment required: file #%d -> base video #%d; %s.",
+                    file_id,
+                    base_file_id,
+                    reason,
+                )
+                issue += " (use --allow-video-timeline-mismatch)."
 
             if issue is not None:
                 requirements.append(AlignmentRequirement(path, issue))

@@ -89,6 +89,23 @@ class MeltAnalyzerTest(TwoToneTestCase):
         self.assertIs(matcher.call_args.kwargs["media_analysis_session"], session)
         matcher.return_value.has_identical_timeline_content.assert_called_once_with()
 
+    def test_missing_duration_does_not_authorize_unchecked_passthrough(self):
+        for lengths in ((None, 6000), (6000, None), (None, None)):
+            for identical in (True, False):
+                with self.subTest(lengths=lengths, identical=identical), patch.object(
+                    self.analyzer, "_videos_have_identical_timeline", return_value=identical,
+                ) as check:
+                    tracks = {path: {"video": [{"length": length}]}
+                              for path, length in zip(("base", "source"), lengths)}
+                    required = self.analyzer._find_alignment_requirements(
+                        tracks, {"base": 1, "source": 2}, [VideoStreamRef("base", 0, 0, None)],
+                        [AudioStreamRef("source", 1, 1, None)], [],
+                    )
+                    check.assert_called_once()
+                    self.assertEqual(len(required), int(not identical))
+                    if required:
+                        self.assertIn("--allow-video-timeline-mismatch", required[0].issue)
+
     def test_duration_mismatch_reports_completed_alignment_precheck(self):
         base_path = "/base.mkv"
         source_path = "/source.mkv"
