@@ -1248,7 +1248,7 @@ class PairMatcher:
         if self.discovery.alternative:
             return matching_pairs, "ambiguous ordered image sequences", (), ()
         if len(self.discovery.runs) > 1:
-            return matching_pairs, "multiple ordered runs separated by edits", (), ()
+            return matching_pairs, "multiple ordered runs require separate verification", (), ()
 
         fit = self._fit_global_linear(matching_pairs)
         if not isinstance(fit, GlobalLinearFit):
@@ -1634,7 +1634,7 @@ class PairMatcher:
         """
         return any(
             matching_analysis.temporary_frame_offset_excursion(
-                group, self.lhs.all_frames, self.rhs.all_frames,
+                group, self.lhs.all_frames, self.rhs.all_frames, rhs_fps=self.rhs.fps,
             ) is None
             for group in matching_analysis.group_content_discontinuities(
                 list(content_discontinuities)

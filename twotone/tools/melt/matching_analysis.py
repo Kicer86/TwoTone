@@ -100,6 +100,10 @@ def snap_to_nearest_frame(keys: list[int], target: int) -> int:
     return min(candidates, key=lambda key: abs(key - target))
 
 
+def _compensating(frame_errors: tuple[float, ...], tolerance: float) -> bool:
+    return min(frame_errors) < 0 < max(frame_errors) and abs(sum(frame_errors)) <= tolerance
+
+
 def describe_discontinuity_regions(
     groups: list[DiscontinuityGroup],
     lhs_all_frames: FramesInfo,
@@ -134,11 +138,7 @@ def describe_discontinuity_regions(
             rhs_frame_range=(step_frame_ranges[0][2], step_frame_ranges[-1][3]),
             step_frame_ranges=step_frame_ranges,
             frame_errors=frame_errors,
-            compensating=(
-                len(group) > 1
-                and min(frame_errors) < 0 < max(frame_errors)
-                and abs(sum(frame_errors)) <= compensation_tolerance_frames
-            ),
+            compensating=_compensating(frame_errors, compensation_tolerance_frames),
         ))
     return tuple(descriptions)
 
@@ -617,18 +617,23 @@ def temporary_frame_offset_excursion(
     group: DiscontinuityGroup,
     lhs_all_frames: FramesInfo,
     rhs_all_frames: FramesInfo,
+    *,
+    rhs_fps: float,
 ) -> tuple[int, int] | None:
     """Return the temporary shift and outer offset for one restored jump.
 
-    A two-step group whose outer anchors share one frame offset describes a
+    Opposing steps whose outer anchors share one frame offset describe a
     local shift that returns at the next anchor.  Any other group is not a
     temporary excursion.
     """
     if len(group) != 2:
         return None
 
-    lhs_from, lhs_middle, rhs_from, rhs_middle, _ = group[0]
-    _, lhs_to, _, rhs_to, _ = group[1]
+    lhs_from, lhs_middle, rhs_from, rhs_middle, first = group[0]
+    _, lhs_to, _, rhs_to, second = group[1]
+    errors = first * rhs_fps / 1000, second * rhs_fps / 1000
+    if not _compensating(errors, MAX_GLOBAL_LINEAR_STEP_ERROR_FRAMES):
+        return None
     lhs_frame_from = int(lhs_all_frames[lhs_from]["frame_id"])
     lhs_frame_middle = int(lhs_all_frames[lhs_middle]["frame_id"])
     lhs_frame_to = int(lhs_all_frames[lhs_to]["frame_id"])

@@ -107,15 +107,15 @@ class MatchingAnalysisUnitTest(unittest.TestCase):
         group = [(0, 1000, 0, 800, 200), (1000, 2000, 800, 2000, -200)]
 
         self.assertEqual(
-            matching_analysis.temporary_frame_offset_excursion(group, lhs_frames, rhs_frames),
+            matching_analysis.temporary_frame_offset_excursion(group, lhs_frames, rhs_frames, rhs_fps=25),
             (5, -1),
         )
         self.assertIsNone(
-            matching_analysis.temporary_frame_offset_excursion(group[:1], lhs_frames, rhs_frames),
+            matching_analysis.temporary_frame_offset_excursion(group[:1], lhs_frames, rhs_frames, rhs_fps=25),
         )
         rhs_frames[2000] = {"frame_id": 53}
         self.assertIsNone(
-            matching_analysis.temporary_frame_offset_excursion(group, lhs_frames, rhs_frames),
+            matching_analysis.temporary_frame_offset_excursion(group, lhs_frames, rhs_frames, rhs_fps=25),
         )
 
     @staticmethod

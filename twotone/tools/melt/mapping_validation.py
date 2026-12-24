@@ -13,6 +13,7 @@ from . import debug_routines, matching_analysis
 from .matching_analysis import Discontinuity
 from .melt_common import format_timestamp
 from .pair_matcher import MappingRelation, SegmentsMappingResult
+from .regional_matching import Gap, RegionalMapping
 
 # Smallest accepted ``--max-temporary-frame-offset``: a temporary shift of at
 # most this many frames is already within the global-linear step tolerance.
@@ -61,25 +62,48 @@ def validate_mapping(
     whose pairs support no relation.
     """
     lhs_label, rhs_label = f"#{lhs_id}", f"#{rhs_id}"
-    speed_ratio = playback_speed_ratio(matching.mapping)
-    if speed_ratio is not None and abs(speed_ratio - 1.0) > MAX_PLAYBACK_SPEED_DELTA:
-        raise matching_failure_error(
-            f"Cannot align {consumer}: the matched video content of {rhs_label} plays "
-            f"at {speed_ratio:.3f}x the speed of {lhs_label}, beyond the plausible "
-            f"±{MAX_PLAYBACK_SPEED_DELTA:.0%}; the videos were most likely matched incorrectly.",
-            lhs_id=lhs_id,
-            rhs_id=rhs_id,
-            context_label=context_label,
-            logger=logger,
+
+    def failure(reason: str) -> RuntimeError:
+        return matching_failure_error(
+            f"Cannot align {consumer}: {reason}.",
+            lhs_id=lhs_id, rhs_id=rhs_id, logger=logger, context_label=context_label,
         )
 
-    unresolved = _without_accepted_temporary_offsets(
-        matching,
-        max_temporary_frame_offset,
-        lhs_label=lhs_label,
-        rhs_label=rhs_label,
-        logger=logger,
-    )
+    regional = matching.regional
+    if not matching.mapping:
+        raise failure("no shared video timeline mapping was found")
+    for before, after in zip(matching.mapping, matching.mapping[1:]):
+        if after[0] <= before[0] or after[1] <= before[1]:
+            raise failure(f"unsupported picture order between {before} and {after} ms")
+    if regional and regional.correspondence_uncertainty:
+        raise failure(regional.correspondence_uncertainty)
+
+    def check_ratio(ratio: float | None) -> None:
+        if ratio is not None and abs(ratio - 1.0) > MAX_PLAYBACK_SPEED_DELTA:
+            raise failure(
+                f"the matched video content of {rhs_label} plays at {ratio:.3f}x the speed "
+                f"of {lhs_label}, beyond the plausible ±{MAX_PLAYBACK_SPEED_DELTA:.0%}. "
+                "The videos were most likely matched incorrectly"
+            )
+
+    timing = matching.timing_discontinuities or (regional.pts_defects if regional else ())
+    if regional and regional.gaps:
+        # A span crossing a cut measures the insertion as playback drift.
+        check_ratio(regional.clock.tempo)
+        gap = _unsupported_gap(regional, matching.content_discontinuities)
+        if gap is not None:
+            location = debug_routines.gap_location(gap, lhs_id, rhs_id)
+            if gap.kind != "unresolved" or regional.local_edits:
+                raise failure(
+                    f"local frame-sequence difference {location}. "
+                    "An internal edit or an uncertain cut cannot be executed"
+                )
+            if not timing:
+                raise failure(f"unresolved gap {location} ({matching.unresolved_reason or 'uncertain boundary'})")
+    else:
+        check_ratio(playback_speed_ratio(matching.mapping))
+
+    unresolved, temporary = _classify_offsets(matching, max_temporary_frame_offset)
     if unresolved:
         _refuse_content_discontinuities(
             matching,
@@ -91,10 +115,10 @@ def validate_mapping(
             context_label=context_label,
         )
 
-    if matching.timing_discontinuities:
+    if timing:
         debug_routines.log_timing_discontinuities(
             logger,
-            matching.timing_discontinuities,
+            timing,
             consumer=consumer,
             lhs_id=lhs_id,
             rhs_id=rhs_id,
@@ -109,24 +133,31 @@ def validate_mapping(
             logger=logger,
         )
 
-    if not matching.mapping:
-        raise matching_failure_error(
-            f"Cannot align {consumer}: no shared video timeline mapping was found.",
-            lhs_id=lhs_id,
-            rhs_id=rhs_id,
-            context_label=context_label,
-            logger=logger,
+    if matching.relation is MappingRelation.UNRESOLVED:
+        raise failure(
+            "the matched video content does not support one time offset with a constant "
+            f"playback speed ({matching.unresolved_reason or 'insufficient evidence'}). "
+            "Internal content edits and variable playback speed are not supported"
         )
 
-    if matching.relation is MappingRelation.UNRESOLVED:
-        raise matching_failure_error(
-            f"Cannot align {consumer}: the matched video content does not support one "
-            f"time offset with a constant playback speed ({matching.unresolved_reason}). "
-            "Internal content edits and variable playback speed are not supported.",
-            lhs_id=lhs_id,
-            rhs_id=rhs_id,
-            context_label=context_label,
-            logger=logger,
+    if regional and regional.clock.tempo is None:
+        raise failure(regional.clock.uncertainty or "no supported constant playback rate")
+    if regional and regional.gaps:
+        # A tolerated excursion still runs through the global executor.
+        check_ratio(playback_speed_ratio(matching.mapping))
+    for step, temporary_offset, outer_offset in temporary:
+        logger.warning(
+            "Accepting temporary %d-frame alignment offset between "
+            "%s frame %d at %s and %s frame %d at %s; the next "
+            "matched frames return to the same outer offset of %+d frame(s).",
+            temporary_offset,
+            lhs_label,
+            int(matching.lhs_all_frames[step.lhs_to]["frame_id"]),
+            format_timestamp(step.lhs_to),
+            rhs_label,
+            int(matching.rhs_all_frames[step.rhs_to]["frame_id"]),
+            format_timestamp(step.rhs_to),
+            outer_offset,
         )
 
 
@@ -145,47 +176,44 @@ def playback_speed_ratio(mapping: list[tuple[int, int]]) -> float | None:
     return (max(rhs_timestamps) - min(rhs_timestamps)) / lhs_span
 
 
-def _without_accepted_temporary_offsets(
+def _unsupported_gap(regional: RegionalMapping, steps: tuple[Discontinuity, ...]) -> Gap | None:
+    """Only exact step brackets may proceed to the temporary-offset check."""
+    for gap in regional.gaps:
+        if gap.kind != "unresolved":
+            return gap
+    if regional.local_edits:
+        return regional.gaps[0]
+
+    brackets = {
+        ((step.lhs_from, step.rhs_from), (step.lhs_to, step.rhs_to))
+        for step in steps
+    }
+    for i, gap in enumerate(regional.gaps):
+        if i + 1 >= len(regional.regions):
+            return gap
+        before = regional.regions[i].observations[-1]
+        after = regional.regions[i + 1].observations[0]
+        if (before, after) not in brackets:
+            return gap
+    return None
+
+
+def _classify_offsets(
     matching: SegmentsMappingResult,
     max_temporary_frame_offset: float,
-    *,
-    lhs_label: str,
-    rhs_label: str,
-    logger: logging.Logger,
-) -> list[Discontinuity]:
-    """Drop temporary offset excursions the user tolerates; keep the rest."""
+) -> tuple[list[Discontinuity], list[tuple[Discontinuity, int, int]]]:
+    """Keep accepted steps for logging only after all checks succeed."""
     remaining: list[Discontinuity] = []
-    for group in matching_analysis.group_content_discontinuities(
-        list(matching.content_discontinuities)
-    ):
+    temporary = []
+    for group in matching_analysis.group_content_discontinuities(list(matching.content_discontinuities)):
         excursion = matching_analysis.temporary_frame_offset_excursion(
-            group, matching.lhs_all_frames, matching.rhs_all_frames,
+            group, matching.lhs_all_frames, matching.rhs_all_frames, rhs_fps=matching.rhs_fps,
         )
-        if (
-            excursion is None
-            or not matching_analysis.MAX_GLOBAL_LINEAR_STEP_ERROR_FRAMES
-            < excursion[0]
-            <= max_temporary_frame_offset
-        ):
+        if excursion and DEFAULT_MAX_TEMPORARY_FRAME_OFFSET < excursion[0] <= max_temporary_frame_offset:
+            temporary.append((group[0], *excursion))
+        else:
             remaining.extend(group)
-            continue
-
-        temporary_offset, outer_offset = excursion
-        _, lhs_middle, _, rhs_middle, _ = group[0]
-        logger.warning(
-            "Accepting temporary %d-frame alignment offset between "
-            "%s frame %d at %s and %s frame %d at %s; the next "
-            "matched frames return to the same outer offset of %+d frame(s).",
-            temporary_offset,
-            lhs_label,
-            int(matching.lhs_all_frames[lhs_middle]["frame_id"]),
-            format_timestamp(lhs_middle),
-            rhs_label,
-            int(matching.rhs_all_frames[rhs_middle]["frame_id"]),
-            format_timestamp(rhs_middle),
-            outer_offset,
-        )
-    return remaining
+    return remaining, temporary
 
 
 def _refuse_content_discontinuities(
@@ -205,7 +233,7 @@ def _refuse_content_discontinuities(
     suggested_temporary_offsets: list[int] = []
     for group in groups:
         excursion = matching_analysis.temporary_frame_offset_excursion(
-            group, matching.lhs_all_frames, matching.rhs_all_frames,
+            group, matching.lhs_all_frames, matching.rhs_all_frames, rhs_fps=matching.rhs_fps,
         )
         if excursion is not None and excursion[0] > max_temporary_frame_offset:
             suggested_temporary_offsets.append(excursion[0])

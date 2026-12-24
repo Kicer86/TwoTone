@@ -4,6 +4,7 @@ import os
 import shutil
 
 from collections.abc import Callable
+from fractions import Fraction
 from typing import Literal
 
 import numpy as np
@@ -13,6 +14,7 @@ from . import matching_analysis
 from .matching_analysis import CoverageSummary, Discontinuity, DiscontinuityGroup
 from .melt_common import FramesInfo, format_timestamp_range
 from .phash_cache import PhashCache
+from .regional_matching import Gap
 
 
 def _frame_path(frames: FramesInfo, timestamp: int) -> str | None:
@@ -249,6 +251,17 @@ def render_overlap_diagram(
             f"spans {format_time(rhs_end - rhs_start)} there)"
         )
     return lines
+
+
+def _ms(value: Fraction | float | None) -> str:
+    return "?" if value is None else f"{float(value):.3f}".rstrip("0").rstrip(".")
+
+
+def gap_location(gap: Gap, lhs_id: int, rhs_id: int) -> str:
+    return (
+        f"at {_ms(gap.start_ms[0])} ms in #{lhs_id} "
+        f"and {_ms(gap.start_ms[1])} ms in #{rhs_id}"
+    )
 
 
 def log_coverage(
