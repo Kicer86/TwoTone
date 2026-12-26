@@ -2,7 +2,9 @@
 
 import logging
 import os
+import re
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from typing import Any
 
 import pysubs2
@@ -11,6 +13,7 @@ from ..utils import files_utils, process_utils, subtitles_utils, video_utils
 from . import matching_analysis
 from .melt_common import SubtitleStreamRef, file_tracks, find_track
 from .pair_matcher import SegmentsMappingResult
+from .regional_placement import PlacementPlan
 from .track_timeline import mkvmerge_preserves_start
 
 
@@ -79,7 +82,12 @@ class SubtitleAlignment:
         source_mapping_to_video_ms: int,
         output_mapping_to_video_ms: int,
         source_description: str,
+        placement: PlacementPlan | None = None,
     ) -> None:
+        if placement is not None:
+            cls._retime_regions(content, placement, source_mapping_to_video_ms,
+                                output_mapping_to_video_ms, source_description)
+            return
         mapping = matching_analysis.strict_mapping(matching.mapping)
         if len(mapping) < 2:
             raise RuntimeError(
@@ -126,6 +134,44 @@ class SubtitleAlignment:
                     "has no positive duration after retiming."
                 )
 
+    @staticmethod
+    def _retime_regions(
+        content: pysubs2.SSAFile, plan: PlacementPlan, source_bias: int, output_bias: int, description: str,
+    ) -> None:
+        """Intersect cues with shared intervals. Never display text over a base gap.
+
+        Comments are never shown, so they carry no timing worth aligning.
+        """
+        events = []
+        for index, event in enumerate(content, 1):
+            if event.is_comment:
+                continue
+            start, end = Fraction(event.start - source_bias), Fraction(event.end - source_bias)
+            for region in plan.regions:
+                first = max(start, region.source_start)
+                last = min(end, region.source_end)
+                if last <= first:
+                    continue
+                was_cut = first != start or last != end
+                if (was_cut or plan.tempo != 1) and (
+                    event.effect or re.search(r"\\(?:[kK]|move|fad|t\()", event.text)
+                ):
+                    raise RuntimeError(f"Cannot split or scale timed effects in {description} event #{index}.")
+                cue = event.copy()
+                cue.start = round(plan.to_base(region, first)) + output_bias
+                cue.end = round(plan.to_base(region, last)) + output_bias
+                # ASS stores centiseconds. A cut can leave a fragment too
+                # short to store or see, but a whole cue must not vanish.
+                vanishes = (cue.end + 5) // 10 <= (cue.start + 5) // 10
+                if vanishes and was_cut:
+                    continue
+                if cue.start < 0 or vanishes:
+                    raise RuntimeError(f"Cannot represent {description} event #{index} after splitting.")
+                events.append(cue)
+        if not events:
+            raise RuntimeError(f"Cannot align {description}: no cues remain in shared content.")
+        content.events = sorted(events, key=lambda cue: cue.start)
+
     def align(
         self,
         subtitle_stream: SubtitleStreamRef,
@@ -136,6 +182,7 @@ class SubtitleAlignment:
         description: str,
         source_mapping_to_video_ms: int,
         output_mapping_to_video_ms: int,
+        placement: PlacementPlan | None = None,
     ) -> tuple[SubtitleStreamRef, dict[str, Any]]:
         if mkvmerge_preserves_start(subtitle_stream.path):
             extracted_base = self.workspace.unique_file("subtitle_source")
@@ -177,6 +224,7 @@ class SubtitleAlignment:
             source_mapping_to_video_ms=source_mapping_to_video_ms,
             output_mapping_to_video_ms=output_mapping_to_video_ms,
             source_description=description,
+            placement=placement,
         )
         output_path = self.workspace.unique_file("aligned_subtitle", "ass")
         content.save(output_path, format_="ass", encoding="utf-8")

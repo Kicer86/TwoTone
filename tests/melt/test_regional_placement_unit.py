@@ -4,11 +4,14 @@ import unittest
 from dataclasses import replace
 from fractions import Fraction
 
+import pysubs2
+
 from twotone.tools.melt import mapping_validation
 from twotone.tools.melt.matching_analysis import Discontinuity
 from twotone.tools.melt.pair_matcher import MappingRelation, SegmentsMappingResult
 from twotone.tools.melt.regional_matching import Clock, Edge, Gap, Region, RegionalMapping, fit_clock
 from twotone.tools.melt.regional_placement import plan_regions
+from twotone.tools.melt.subtitle_alignment import SubtitleAlignment
 
 
 def edited_mapping():
@@ -104,6 +107,59 @@ class RegionalPlacementTest(unittest.TestCase):
             with self.subTest(evidence=bad), self.assertRaises(RuntimeError):
                 validate(match._replace(regional=bad))
 
+    def test_cues_split_at_cuts_and_disappear_only_in_removed_material(self):
+        match = edited_mapping()
+        cues = pysubs2.SSAFile()
+        cues.events = [
+            pysubs2.SSAEvent(start=950, end=1300, text="split", style="A"),
+            pysubs2.SSAEvent(start=1050, end=1250, text="removed"),
+            pysubs2.SSAEvent(start=2200, end=2300, text="base gap"),
+            pysubs2.SSAEvent(start=3240, end=3350, text="replacement"),
+        ]
+        SubtitleAlignment.retime_content(
+            cues, match, source_mapping_to_video_ms=50, output_mapping_to_video_ms=100,
+            source_description="test", placement=validate(match),
+        )
+        self.assertEqual([(cue.start, cue.end, cue.text) for cue in cues], [
+            (1000, 1100, "split"), (1100, 1150, "split"),
+            (2050, 2100, "base gap"), (2200, 2250, "base gap"),
+            (3190, 3200, "replacement"), (3280, 3340, "replacement"),
+        ])
+        self.assertEqual([cue.style for cue in cues[:2]], ["A", "A"])
+
+    def test_a_cut_fragment_too_short_to_store_is_dropped(self):
+        match = edited_mapping()
+        cues = pysubs2.SSAFile()
+        cues.events = [
+            pysubs2.SSAEvent(start=500, end=1204, text="ends just after the cut"),
+            pysubs2.SSAEvent(start=1050, end=1203, text="removed but for 3 ms"),
+        ]
+        plan = validate(match)
+        SubtitleAlignment.retime_content(
+            cues, match, source_mapping_to_video_ms=0, output_mapping_to_video_ms=0,
+            source_description="test", placement=plan,
+        )
+        self.assertEqual([(cue.start, cue.end) for cue in cues], [(500, 1000)])
+        cues.events = [pysubs2.SSAEvent(start=500, end=503, text="whole")]
+        with self.assertRaisesRegex(RuntimeError, "Cannot represent"):
+            SubtitleAlignment.retime_content(
+                cues, match, source_mapping_to_video_ms=0, output_mapping_to_video_ms=0,
+                source_description="test", placement=plan,
+            )
+
+    def test_comments_do_not_restrict_retiming(self):
+        match = edited_mapping()
+        cues = pysubs2.SSAFile()
+        cues.events = [
+            pysubs2.SSAEvent(start=950, end=1300, text=r"{\k20}template", effect="karaoke", type="Comment"),
+            pysubs2.SSAEvent(start=100, end=300, text="shown"),
+        ]
+        SubtitleAlignment.retime_content(
+            cues, match, source_mapping_to_video_ms=0, output_mapping_to_video_ms=0,
+            source_description="test", placement=validate(match),
+        )
+        self.assertEqual([cue.text for cue in cues], ["shown"])
+
     def test_only_the_outer_tail_can_stop_at_the_last_verified_picture_start(self):
         match = edited_mapping()
         evidence = match.regional
@@ -117,3 +173,14 @@ class RegionalPlacementTest(unittest.TestCase):
         match = edited_mapping()
         with self.assertRaisesRegex(RuntimeError, "unexplained frame step"):
             validate(match._replace(content_discontinuities=(Discontinuity(0, 500, 0, 500, 120),)))
+
+    def test_refuse_empty_track_and_timed_effects_across_a_cut(self):
+        match = edited_mapping()
+        for start, text, reason in ((1050, "missing", "no cues"), (950, r"{\k20}song", "timed effects")):
+            with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, reason):
+                cues = pysubs2.SSAFile()
+                cues.append(pysubs2.SSAEvent(start=start, end=1100, text=text))
+                SubtitleAlignment.retime_content(
+                    cues, match, source_mapping_to_video_ms=0, output_mapping_to_video_ms=0,
+                    source_description="test", placement=validate(match),
+                )
