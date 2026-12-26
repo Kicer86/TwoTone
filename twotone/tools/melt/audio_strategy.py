@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from . import matching_analysis
 from .audio_patcher import AudioStrategy, segment_range
 from .pair_matcher import SegmentsMappingResult
+from .regional_placement import PlacementPlan
 
 FPS_RATIO_TOLERANCE = 0.001
 # Effective-fps ratios closer to 1.0 than this are treated as the same
@@ -31,6 +32,7 @@ class AudioPlan:
     strategy: AudioStrategy
     mapping: list[tuple[int, int]]
     unscaled_shift_ms: int = 0
+    placement: PlacementPlan | None = None
 
 
 def plan_audio(
@@ -38,6 +40,7 @@ def plan_audio(
     *,
     tempo_ratio: float | None,
     stream_bias_ms: int,
+    placement: PlacementPlan | None = None,
 ) -> AudioPlan:
     """Choose the strategy and build its mapping and placement shift.
 
@@ -45,6 +48,8 @@ def plan_audio(
     unknown); *stream_bias_ms* is the base-minus-source mapping-to-stream
     bias used to place an unscaled track (see ``unscaled_timeline_shift_ms``).
     """
+    if placement is not None:
+        return AudioPlan(AudioStrategy.REGIONAL, [], placement=placement)
     strategy = choose_strategy(matching, tempo_ratio)
     if strategy == AudioStrategy.UNSCALED:
         # Keep an off-grid origin exactly when all observations agree

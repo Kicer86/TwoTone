@@ -39,6 +39,7 @@ from .melt_common import (
     planned_video_duration_ms,
 )
 from .pair_matcher import PairMatcher, SegmentsMappingResult
+from .regional_placement import PlacementPlan
 from .subtitle_alignment import SubtitleAlignment
 from .track_timeline import TrackTimeline
 
@@ -58,6 +59,7 @@ class AlignmentGroup:
     # Validated PairMatcher mappings by source path, filled before any track
     # is aligned.
     aligned_sources: dict[str, SegmentsMappingResult] = field(default_factory=dict)
+    placements: dict[str, PlacementPlan] = field(default_factory=dict)
 
 
 class SourceAligner:
@@ -138,7 +140,7 @@ class SourceAligner:
         matching = group.aligned_sources[audio_stream.path]
         with self.workspace.scoped_dir("audio_patch") as mwd, \
              generic_utils.TqdmBouncingBar(desc="Processing", **generic_utils.get_tqdm_defaults()):
-            plan = self._plan_audio(base_video, source_video, matching)
+            plan = self._plan_audio(base_video, source_video, matching, group.placements.get(audio_stream.path))
             strategy = plan.strategy
             mapping = plan.mapping
 
@@ -197,6 +199,7 @@ class SourceAligner:
         return self.subtitle_alignment.align(
             subtitle_stream,
             matching,
+            placement=group.placements.get(subtitle_stream.path),
             details=details,
             subtitle_format=subtitle_format,
             description=description,
@@ -301,18 +304,20 @@ class SourceAligner:
         base_video: VideoStreamRef,
         source_video: VideoStreamRef,
         matching: SegmentsMappingResult,
+        placement: PlacementPlan | None = None,
     ) -> audio_strategy.AudioPlan:
         """Probe the facts the audio strategy needs and plan the patch."""
         lhs_span, rhs_span = matching.lhs_frame_span, matching.rhs_frame_span
         plan = audio_strategy.plan_audio(
             matching,
-            tempo_ratio=self._effective_tempo_ratio(
+            placement=placement,
+            tempo_ratio=None if placement else self._effective_tempo_ratio(
                 base_video.path,
                 source_video.path,
                 lhs_span,
                 rhs_span,
             ),
-            stream_bias_ms=(
+            stream_bias_ms=0 if placement else (
                 self._mapping_to_video_ms(base_video, lhs_span)
                 - self._mapping_to_video_ms(source_video, rhs_span)
             ),
@@ -340,11 +345,15 @@ class SourceAligner:
         fill_gaps_from_base: bool,
         output_end_ms: int | None = None,
     ) -> AudioPatchRequest:
-        if not plan.mapping:
+        if plan.placement:
+            target = TimelineInterval(round(plan.placement.regions[0].base_start),
+                                      round(plan.placement.regions[-1].base_end))
+        elif plan.mapping:
+            segment = segment_range(plan.mapping)
+            target = TimelineInterval(segment.lhs_start, segment.lhs_end)
+        else:
             raise RuntimeError("Cannot patch audio without matched frame pairs.")
 
-        mapping_tuple = tuple(plan.mapping)
-        segment = segment_range(mapping_tuple)
         lhs_span = matching.lhs_frame_span if matching is not None else None
         rhs_span = matching.rhs_frame_span if matching is not None else None
         source_timeline = self._video_to_audio_timeline(source_video, source_audio, rhs_span)
@@ -358,9 +367,13 @@ class SourceAligner:
             output_path=output_path,
             source_audio=source_audio,
             base_audio=base_audio,
-            mapping=mapping_tuple,
-            target_interval=TimelineInterval(segment.lhs_start, segment.lhs_end),
-            output_interval=TimelineInterval(0, output_end_ms if output_end_ms is not None else base_duration_ms),
+            mapping=tuple(plan.mapping),
+            placement=plan.placement,
+            target_interval=target,
+            output_interval=TimelineInterval(
+                lhs_span.first_ms if plan.placement and lhs_span else 0,
+                output_end_ms if output_end_ms is not None else base_duration_ms,
+            ),
             source_timeline=source_timeline,
             base_timeline=base_timeline,
             fill_gaps_from_base=fill_gaps_from_base,
