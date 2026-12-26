@@ -143,7 +143,8 @@ class MeltTool(Tool):
         parser.add_argument('--allow-video-timeline-mismatch', '--allow-length-mismatch',
                             dest='allow_video_timeline_mismatch', action='store_true',
                             help='[EXPERIMENTAL] Allow matching video sources whose common content has different '\
-                                 'timeline placement, duration, or playback speed.\n'
+                                 'timeline placement, duration, or one constant playback speed.\n'
+                                 'At verified internal edits, skip source-only material and split text subtitles.\n'
                                  'This may require additional processing that can consume significant time and disk space.')
 
         parser.add_argument(
@@ -153,15 +154,14 @@ class MeltTool(Tool):
             metavar='FRAMES',
             help=(
                 'Maximum temporary video frame-offset excursion accepted when an adjacent opposite step '
-                'returns to exactly the same outer offset (default: %(default)s). Permanent offset changes '
-                'are always rejected. Increasing this value can accept a short inserted or missing fragment.'
+                'returns to exactly the same outer offset (default: %(default)s). This limit does not '
+                'authorize unverified cuts or changes in playback speed.'
             ),
         )
 
         parser.add_argument('--fill-audio-gaps', action='store_true',
-                            help='When audio comes from a file with different length, fill head/tail gaps\n'
-                                 'with audio from the base video file. By default, gaps are filled with silence\n'
-                                 'and the audio is shifted/trimmed without re-encoding when possible.')
+                            help='Fill uncovered intros, internal gaps and outros with the selected base audio.\n'
+                                 'By default uncovered intervals are silent.')
 
         parser.add_argument('--cache-dir',
                             help='Directory for caching expensive per-video operations (scene detection, '

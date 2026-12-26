@@ -247,8 +247,9 @@ class SourceAligner:
                 file_ids[source_path],
             )
             try:
-                mapping_validation.validate_mapping(
+                placement = mapping_validation.validate_mapping(
                     matching,
+                    allow_regional=source_path in group.alignment_paths,
                     consumer=consumer,
                     lhs_id=file_ids[base_path],
                     rhs_id=file_ids[source_path],
@@ -273,6 +274,8 @@ class SourceAligner:
                         self.logger.warning("Could not save regional evidence: %s", error)
                 raise
         group.aligned_sources[source_path] = matching
+        if placement is not None:
+            group.placements[source_path] = placement
 
     def _pair_match(
         self,

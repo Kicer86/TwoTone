@@ -118,6 +118,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
 
         validate.assert_called_once_with(
             matching,
+            allow_regional=False,
             consumer="subtitle",
             lhs_id=1,
             rhs_id=2,
