@@ -70,6 +70,18 @@ class StartProcessTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("encoding failed", result.stderr)
 
+    def test_mkvmerge_progress_keeps_warning_text(self):
+        process = Mock(returncode=1)
+        process.stdout = StringIO("Progress: 10%\nWarning: 'clip: 20%': problem\nProgress: 100%\n")
+        process.communicate.return_value = ("", "")
+        with patch.object(process_utils.subprocess, "Popen", return_value=process), \
+             patch.object(process_utils, "tqdm") as progress:
+            result = process_utils.start_process("mkvmerge", ["source.mkv"], show_progress=True)
+
+        bar = progress.return_value.__enter__.return_value
+        self.assertEqual(bar.update.call_args_list, [call(10), call(90)])
+        self.assertEqual(result, process_utils.ProcessResult(1, "Warning: 'clip: 20%': problem", ""))
+
     def test_ffprobe_progress_drains_output_while_process_is_running(self):
         process = Mock(returncode=0)
         process.communicate.side_effect = [
