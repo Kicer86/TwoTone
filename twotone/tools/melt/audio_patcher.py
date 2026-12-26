@@ -15,6 +15,7 @@ from typing import Any, NamedTuple
 
 from ..utils import process_utils, video_utils
 from .melt_common import AudioStreamRef
+from .regional_audio import render_regions
 from .regional_placement import PlacementPlan
 from .track_timeline import TrackTimeline
 
@@ -161,6 +162,10 @@ class AudioPatcher:
         "mono", "stereo", "3.0", "4.0", "5.0", "5.1", "6.1", "7.1",
     })
 
+    _AAC_SAMPLE_RATES = (
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+    )
+
     def __init__(
         self,
         logger: logging.Logger,
@@ -188,6 +193,8 @@ class AudioPatcher:
             source_params[1],
             self._flac_safe_fmt(source_params[2]),
         )
+        if strategy == AudioStrategy.REGIONAL:
+            return self._execute_regional(request, normalized_params)
         segments = self._build_strategy_audio_segments(request)
         covered_target_interval = TimelineInterval(
             segments[0].target.start_ms,
@@ -301,6 +308,34 @@ class AudioPatcher:
             timeline_start_ms=timeline_start_ms,
             duration_ms=actual_duration_ms,
             transformation=_STRATEGY_TRANSFORMATIONS[strategy],
+        )
+
+    def _execute_regional(self, request: AudioPatchRequest, params: tuple[int, int, str]) -> AudioPatchResult:
+        layout = self._get_audio_channel_layout(request.source_audio)
+        # Cut on the grid of the encoded track. AAC has no rate above 96 kHz.
+        params = (params[0], self._aac_sample_rate(params[1]), params[2])
+        paths, first, stop = render_regions(request, self.timeline, params, layout)
+        # Decode each FLAC with its own STREAMINFO. The concat demuxer can
+        # silently drop blocks when a short first clip has a smaller block size.
+        args = ["-y", "-xerror", "-filter_complex_threads", "1"]
+        for path in paths:
+            args.extend(["-threads", "1", "-i", path])
+        inputs = "".join(f"[{i}:a]" for i in range(len(paths)))
+        filters = [f"{inputs}concat=n={len(paths)}:v=0:a=1", "asetpts=N/SR/TB", *self._layout_filters(layout)]
+        process_utils.raise_on_error(process_utils.start_process(
+            "ffmpeg", [*args, "-filter_complex", ",".join(filters), "-c:a", "aac", request.output_path],
+            logger=self.logger,
+        ))
+        rate = params[1]
+        coverage = self.timeline.audio_coverage(request.output_path, 0)
+        # A final AAC-LC packet can have unsignalled trailing padding.
+        if (coverage.progression_error or coverage.sample_rate != rate or
+                not 0 <= coverage.sample_count - (stop - first) < 1024):
+            raise RuntimeError(f"Invalid regional AAC coverage for samples [{first}, {stop}): {coverage}")
+        return AudioPatchResult(
+            AudioStreamRef(request.output_path, 0, 0, request.source_audio.language),
+            request.output_mapping_to_video_ms + round(Fraction(first * 1000, rate)),
+            round(Fraction((stop - first) * 1000, rate)), AudioStrategy.REGIONAL.value,
         )
 
     def _build_strategy_audio_segments(
@@ -669,6 +704,18 @@ class AudioPatcher:
         return sample_fmt
 
     @classmethod
+    def _aac_sample_rate(cls, rate: int) -> int:
+        """The highest AAC rate not above *rate*, preferably an integer fraction of it."""
+        lower = [r for r in cls._AAC_SAMPLE_RATES if r <= rate] or [cls._AAC_SAMPLE_RATES[-1]]
+        return next((r for r in lower if r >= 44100 and rate % r == 0), lower[0])
+
+    @classmethod
+    def _layout_filters(cls, channel_layout: str | None) -> list[str]:
+        if channel_layout is not None and channel_layout not in cls._AAC_STANDARD_LAYOUTS:
+            return ["aformat=channel_layouts=" + "|".join(sorted(cls._AAC_STANDARD_LAYOUTS))]
+        return []
+
+    @classmethod
     def _concat_and_encode(
         cls,
         parts: list[str],
@@ -684,14 +731,8 @@ class AudioPatcher:
         with open(concat_list_path, "w", encoding="utf-8") as concat_file:
             concat_file.writelines(f"file '{_esc(part)}'\n" for part in parts)
 
-        needs_layout_fix = (
-            channel_layout is not None
-            and channel_layout not in cls._AAC_STANDARD_LAYOUTS
-        )
-        layout_args: list[str] = []
-        if needs_layout_fix:
-            allowed = "|".join(sorted(cls._AAC_STANDARD_LAYOUTS))
-            layout_args = ["-af", f"aformat=channel_layouts={allowed}"]
+        filters = cls._layout_filters(channel_layout)
+        layout_args = ["-af", ",".join(filters)] if filters else []
 
         process_utils.raise_on_error(
             process_utils.start_process("ffmpeg", [

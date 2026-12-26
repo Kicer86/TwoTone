@@ -534,8 +534,8 @@ class TrackTimeline:
         output_path: str,
         *,
         sample_fmt: str = "s32",
-        trim_start_ms: int | None = None,
-        trim_end_ms: int | None = None,
+        trim_start_ms: int | Fraction | None = None,
+        trim_end_ms: int | Fraction | None = None,
         normalize_to: tuple[int, int, str] | None = None,
         logger: logging.Logger | None = None,
     ) -> int:
