@@ -2145,6 +2145,54 @@ class PairMatcherUnitTest(unittest.TestCase):
                     (lhs[40000], lhs[42500], rhs[40000], rhs[42500], -200 if reverse else 200),
                 ])
 
+    def test_global_linear_timing_requires_disagreement_with_decoded_advance(self):
+        # The 24 fps side advances by 274 frames and the 25 fps side by 272.
+        # Millisecond rounding makes that two-frame step measure 2.008 frames.
+        lhs_ids = [14 + 240 * i for i in range(10)]
+        lhs_ids += [lhs_ids[-1] + 274 + 240 * i for i in range(10)]
+        split = lhs_ids[10]
+        for case, removed, shift_ms, defects in (
+            ("edit with regular timestamps", 2, 0, 0),
+            ("edit with a sub-frame timestamp step", 2, -19, 1),
+            ("edit with a timestamp step", 2, -40, 1),
+            ("timestamp step alone", 0, -80, 1),
+        ):
+            lhs_frames = {round(i * 1000 / 24): {"frame_id": i, "path": None} for i in range(split + 2400)}
+            rhs_frames = {
+                i * 40 + (shift_ms if i >= split - removed else 0): {"frame_id": i, "path": None}
+                for i in range(split + 2400)
+            }
+            pairs = [
+                (round(i * 1000 / 24),
+                 (i - removed) * 40 + shift_ms if i >= split else i * 40)
+                for i in lhs_ids
+            ]
+            for reverse in (False, True):
+                with self.subTest(case=case, reverse=reverse):
+                    mapping = [(r, l) for l, r in pairs] if reverse else pairs
+                    frames = (rhs_frames, lhs_frames) if reverse else (lhs_frames, rhs_frames)
+                    rates = (25.0, 24.0) if reverse else (24.0, 25.0)
+
+                    report = matching_analysis.classify_global_linear_discontinuities(
+                        mapping, *frames, frame_slope=1.0, lhs_fps=rates[0], rhs_fps=rates[1],
+                    )
+
+                    self.assertEqual(report.content, [])
+                    self.assertEqual(
+                        [step[:4] for step in report.timing],
+                        [(mapping[9][0], mapping[10][0], mapping[9][1], mapping[10][1])] * defects,
+                    )
+
+                    # The step still marks where more scene evidence is needed.
+                    nominated = matching_analysis.find_global_linear_content_discontinuities(
+                        mapping, *frames, frame_slope=0.9997, lhs_fps=rates[0], rhs_fps=rates[1],
+                        require_decoded_confirmation=False,
+                    )
+                    self.assertIn(
+                        (mapping[9][0], mapping[10][0], mapping[9][1], mapping[10][1]),
+                        [step[:4] for step in nominated],
+                    )
+
     def test_global_linear_timing_preserves_variable_pts_at_observed_speed(self):
         lhs_timestamps = [i * 40 + (20 if 40000 <= i < 40020 and i % 2 else 0)
                           for i in range(48000)]

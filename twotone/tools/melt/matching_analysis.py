@@ -336,7 +336,13 @@ def classify_global_linear_discontinuities(
             lhs_to, rhs_to = pairs[index + 1]
             deficit_ms = (lhs_to - lhs_from) * timestamp_slope - (rhs_to - rhs_from)
             deficit_frames = deficit_ms * rhs_fps / 1000
-            result = timing_result
+            # A step both measurements agree on is no timestamp defect, but it
+            # still nominates the region for closer matching.
+            # Each interval has two endpoints rounded to milliseconds.
+            # Allow 1 ms per clock, converting the left error to right time.
+            decoded_ms = decoded_deficit * 1000 / rhs_fps
+            agrees = abs(deficit_ms - decoded_ms) <= 1 + timestamp_slope
+            result = frame_steps if agrees else timing_result
         else:
             deficit_ms = deficit_frames * 1000 / rhs_fps
             result = content_result
