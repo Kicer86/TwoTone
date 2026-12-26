@@ -14,6 +14,7 @@ from .matching_analysis import Discontinuity
 from .melt_common import format_timestamp
 from .pair_matcher import MappingRelation, SegmentsMappingResult
 from .regional_matching import Gap, RegionalMapping
+from .regional_placement import PlacementPlan, plan_regions
 
 # Smallest accepted ``--max-temporary-frame-offset``: a temporary shift of at
 # most this many frames is already within the global-linear step tolerance.
@@ -52,14 +53,15 @@ def validate_mapping(
     max_temporary_frame_offset: float,
     logger: logging.Logger,
     context_label: str | None = None,
-) -> None:
-    """Raise ``RuntimeError`` unless *matching* is safe to align *consumer*.
+    allow_regional: bool = False,
+) -> PlacementPlan | None:
+    """Return placements for a regional executor, None for one global line.
 
     *consumer* names the track type being aligned (``"audio"`` or
     ``"subtitle"``) in the error.  A temporary frame offset that returns at
     the next matched anchor is accepted up to *max_temporary_frame_offset*
-    frames; every other content discontinuity is refused, as is a mapping
-    whose pairs support no relation.
+    frames. An internal edit requires an explicit regional executor and
+    separate evidence for every splice, regardless of that tolerance.
     """
     lhs_label, rhs_label = f"#{lhs_id}", f"#{rhs_id}"
 
@@ -90,6 +92,11 @@ def validate_mapping(
     if regional and regional.gaps:
         # A span crossing a cut measures the insertion as playback drift.
         check_ratio(regional.clock.tempo)
+        if allow_regional and regional.local_edits and not timing:
+            try:
+                return plan_regions(regional, matching.content_discontinuities)
+            except ValueError as error:
+                raise failure(str(error)) from error
         gap = _unsupported_gap(regional, matching.content_discontinuities)
         if gap is not None:
             location = debug_routines.gap_location(gap, lhs_id, rhs_id)
@@ -159,6 +166,7 @@ def validate_mapping(
             format_timestamp(step.rhs_to),
             outer_offset,
         )
+    return None
 
 
 def playback_speed_ratio(mapping: list[tuple[int, int]]) -> float | None:

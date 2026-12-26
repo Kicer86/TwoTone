@@ -1,0 +1,82 @@
+import logging
+import unittest
+from dataclasses import replace
+from fractions import Fraction
+
+from twotone.tools.melt import mapping_validation
+from twotone.tools.melt.matching_analysis import Discontinuity
+from twotone.tools.melt.pair_matcher import MappingRelation, SegmentsMappingResult
+from twotone.tools.melt.regional_matching import Clock, Edge, Gap, Region, RegionalMapping
+from twotone.tools.melt.regional_placement import plan_regions
+
+
+def edited_mapping():
+    # 200 ms source-only, 100 ms base-only, then replace 80 ms with 40 ms.
+    spans = [(0, 1000, 0, 1000), (1000, 2000, 1200, 2200),
+             (2100, 3100, 2200, 3200), (3180, 4180, 3240, 4240)]
+    regions = []
+    for left, end, right, stop in spans:
+        pairs = ((left, right), (left + 500, right + 500), (end - 40, stop - 40))
+        regions.append(Region(Edge(pairs[0], pairs[0], "observed", pairs[0]),
+                              Edge((end, stop), pairs[-1], "observed", pairs[-1]), pairs, right - left))
+    gaps = tuple(Gap(kind, before.end.at_ms, after.start.at_ms)
+                 for kind, before, after in zip(("rhs_only", "lhs_only", "replaced"), regions, regions[1:]))
+    clock = Clock(1, tuple(r.offset_ms for r in regions), 0, None)
+    pairs = [p for region in regions for p in region.observations]
+    evidence = RegionalMapping(tuple(regions), gaps, clock, (), None, local_edits=True)
+    return SegmentsMappingResult(pairs, {}, {}, MappingRelation.UNRESOLVED, 25, 25, regional=evidence)
+
+
+def validate(match):
+    return mapping_validation.validate_mapping(
+        match, consumer="audio", lhs_id=1, rhs_id=2, max_temporary_frame_offset=100,
+        logger=logging.getLogger("test.regional"), allow_regional=True,
+    )
+
+
+class RegionalPlacementTest(unittest.TestCase):
+    def test_confirmed_edits_form_separate_half_open_intervals(self):
+        plan = validate(edited_mapping())
+        self.assertEqual(plan.tempo, Fraction(1))
+        self.assertEqual([(r.base_start, r.base_end, r.source_start, r.source_end) for r in plan.regions],
+                         [(0, 1000, 0, 1000), (1000, 2000, 1200, 2200),
+                          (2100, 3100, 2200, 3200), (3180, 4180, 3240, 4240)])
+        self.assertEqual([g.kind for g in plan.gaps], ["rhs_only", "lhs_only", "replaced"])
+
+    def test_incomplete_or_inconsistent_evidence_cannot_drive_an_executor(self):
+        match = edited_mapping()
+        evidence = match.regional
+        first = evidence.regions[0]
+        for change in (
+            first._replace(end=first.end._replace(status="inferred")),
+            first._replace(start=first.start._replace(at_ms=(0, None))),
+            first._replace(observations=first.observations[::2]),
+            first._replace(observations=((0, 0), (500, 530), (960, 960))),
+            first._replace(end=first.end._replace(at_ms=(1000, 1030))),
+        ):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                validate(match._replace(regional=replace(evidence, regions=(change, *evidence.regions[1:]))))
+        for bad in (
+            replace(evidence, clock=evidence.clock._replace(tempo=1.04)),
+            replace(evidence, clock=evidence.clock._replace(tempo=None)),
+            replace(evidence, local_edits=False),
+            replace(evidence, gaps=evidence.gaps[:-1]),
+            replace(evidence, gaps=(evidence.gaps[0]._replace(kind="unresolved"), *evidence.gaps[1:])),
+            replace(evidence, pts_defects=((0, 1, 0, 2, 1),)),
+        ):
+            with self.subTest(evidence=bad), self.assertRaises(RuntimeError):
+                validate(match._replace(regional=bad))
+
+    def test_only_the_outer_tail_can_stop_at_the_last_verified_picture_start(self):
+        match = edited_mapping()
+        evidence = match.regional
+        last = evidence.regions[-1]
+        tail = last._replace(end=last.end._replace(status="unresolved", at_ms=(None, None)))
+        bounded = replace(evidence, regions=(*evidence.regions[:-1], tail))
+        plan = validate(match._replace(regional=bounded))
+        self.assertEqual((plan.regions[-1].base_end, plan.regions[-1].source_end), last.end.support)
+
+    def test_separate_unexplained_step_is_not_authorized_by_a_cut(self):
+        match = edited_mapping()
+        with self.assertRaisesRegex(RuntimeError, "unexplained frame step"):
+            validate(match._replace(content_discontinuities=(Discontinuity(0, 500, 0, 500, 120),)))
