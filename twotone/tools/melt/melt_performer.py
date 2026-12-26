@@ -27,7 +27,7 @@ from .melt_common import (
     planned_video_duration_ms,
 )
 from .melt_plan import MeltTitlePlan
-from .regional_output import verify_regional_output
+from .regional_output import only_uid_reassignments, verify_regional_output
 from .source_aligner import AlignmentGroup, SourceAligner
 from .track_timeline import PreparationPlan, TrackTimeline, mkvmerge_preserves_start
 
@@ -235,9 +235,17 @@ class MeltPerformer:
 
                     self.logger.info("Generating file: %s", self._display_path(output))
 
-                    process_utils.raise_on_error(
-                        process_utils.start_process("mkvmerge", generation_args, show_progress=True, logger=self.logger)
+                    regional = any(entry.regional for entry in streams_list_sorted)
+                    if regional:
+                        # Keep the UID warning recognizable regardless of the user's locale.
+                        generation_args.extend(["--ui-language", "en_US"])
+                    status = process_utils.start_process(
+                        "mkvmerge", generation_args, show_progress=True, logger=self.logger,
                     )
+                    if regional and status.returncode == 1 and only_uid_reassignments(status, group, streams_list_sorted):
+                        self.logger.warning("mkvmerge reassigned duplicate track UIDs. Verifying output tracks.")
+                    else:
+                        process_utils.raise_on_error(status)
 
                     expected_duration_ms = (
                         planned_video_duration_ms(
@@ -258,7 +266,7 @@ class MeltPerformer:
                         if video_streams and preparation else None,
                         logger=self.logger,
                     )
-                    if any(entry.regional for entry in streams_list_sorted):
+                    if regional:
                         verify_regional_output(
                             staged_output.path, group, streams_list_sorted, preferred_audio,
                             self.timeline, expected_duration_ms,

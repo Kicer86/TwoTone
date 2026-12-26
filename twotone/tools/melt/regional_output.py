@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from collections import Counter
 from collections.abc import Sequence
 from itertools import zip_longest
@@ -106,6 +107,26 @@ def _selected_uids(group: MeltGroupPlan, entries: Sequence["_StreamEntry"]) -> l
         track = find_track(tracks, entry.mkvmerge_track_id)
         uids.append(track.get("uid") if track else None)
     return uids
+
+
+def only_uid_reassignments(
+    status: process_utils.ProcessResult, group: MeltGroupPlan, entries: Sequence["_StreamEntry"],
+) -> bool:
+    """Accept exit 1 only for exactly the collisions among the selected original tracks."""
+    if status.stderr.strip():
+        return False
+    expected = Counter(uid for uid in _selected_uids(group, entries) if uid)
+    warnings: Counter[int] = Counter()
+    for line in status.stdout.splitlines():
+        if line.startswith("Warning:"):
+            match = re.fullmatch(
+                r"Warning: '.*': Could not keep a track's UID (\d+) because it is already allocated "
+                r"for another track\. A new random UID will be allocated automatically\.", line,
+            )
+            if not match:
+                return False
+            warnings[int(match[1])] += 1
+    return bool(warnings) and warnings == {uid: count - 1 for uid, count in expected.items() if count > 1}
 
 
 def verify_regional_output(
