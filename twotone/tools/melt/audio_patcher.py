@@ -15,6 +15,7 @@ from typing import Any, NamedTuple
 
 from ..utils import process_utils, video_utils
 from .melt_common import AudioStreamRef
+from .regional_placement import PlacementPlan
 from .track_timeline import TrackTimeline
 
 
@@ -36,6 +37,7 @@ class AudioStrategy(enum.Enum):
 
     UNSCALED = "unscaled_normalized"
     GLOBAL_TIME_SCALE = "global_time_scale"
+    REGIONAL = "regional"
 
 
 # Raw and scaled FLAC part labels per strategy.
@@ -102,6 +104,7 @@ class AudioPatchRequest:
     output_mapping_to_video_ms: int = 0
     # Base-minus-source placement shift for UNSCALED.
     unscaled_shift_ms: int = 0
+    placement: PlacementPlan | None = None
 
 
 @dataclass(frozen=True)

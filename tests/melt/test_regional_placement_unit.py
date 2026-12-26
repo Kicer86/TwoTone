@@ -3,15 +3,20 @@ import random
 import unittest
 from dataclasses import replace
 from fractions import Fraction
+from unittest.mock import Mock
 
 import pysubs2
 
 from twotone.tools.melt import mapping_validation
+from twotone.tools.melt.audio_patcher import AudioPatchRequest, AudioStrategy, TimelineInterval, VideoToAudioTimeline
 from twotone.tools.melt.matching_analysis import Discontinuity
+from twotone.tools.melt.melt_common import AudioStreamRef
 from twotone.tools.melt.pair_matcher import MappingRelation, SegmentsMappingResult
+from twotone.tools.melt.regional_audio import _pieces
 from twotone.tools.melt.regional_matching import Clock, Edge, Gap, Region, RegionalMapping, fit_clock
-from twotone.tools.melt.regional_placement import plan_regions
+from twotone.tools.melt.regional_placement import Placement, PlacementPlan, plan_regions
 from twotone.tools.melt.subtitle_alignment import SubtitleAlignment
+from twotone.tools.melt.track_timeline import AudioCoverage
 
 
 def edited_mapping():
@@ -39,6 +44,47 @@ def validate(match):
 
 
 class RegionalPlacementTest(unittest.TestCase):
+    def test_fractional_frame_splices_do_not_accumulate_sample_rounding(self):
+        frame = Fraction(1001, 24)
+        regions = tuple(Placement(i * 5 * frame, (i * 5 + 4) * frame, i * 4 * frame, (i + 1) * 4 * frame)
+                        for i in range(1000))
+        gaps = tuple(Gap("lhs_only", (a.base_end, a.source_end), (b.base_start, b.source_start))
+                     for a, b in zip(regions, regions[1:]))
+        duration = TimelineInterval(0, round(regions[-1].base_end))
+        request = AudioPatchRequest(
+            "", "", AudioStreamRef("source", 1, 1, None), None, (), duration, duration,
+            VideoToAudioTimeline(0, 0), None, False, AudioStrategy.REGIONAL,
+            placement=PlacementPlan(Fraction(1), regions, gaps),
+        )
+        timeline = Mock()
+        rate = 44100
+        timeline.audio_coverage.return_value = AudioCoverage(rate, 0, 200 * rate, None)
+        pieces = _pieces(request, timeline, rate)
+        self.assertEqual(len(pieces), 1999)
+        for piece, region in zip(pieces[::2], regions, strict=True):
+            self.assertEqual(piece.start, round(region.base_start * rate / 1000))
+            self.assertEqual(piece.stop, round(region.base_end * rate / 1000))
+        self.assertEqual(sum(p.stop - p.start for p in pieces), pieces[-1].stop)
+
+    def test_output_may_start_within_a_millisecond_of_the_first_picture(self):
+        frame = Fraction(1001, 24)
+        for begin, fill in ((42, False), (42, True), (41, True)):
+            with self.subTest(begin=begin, fill=fill):
+                regions = (Placement(frame, 10 * frame, frame, 10 * frame),
+                           Placement(20 * frame, 100 * frame, 10 * frame, 90 * frame))
+                end = TimelineInterval(begin, round(100 * frame))
+                request = AudioPatchRequest(
+                    "", "", AudioStreamRef("source", 1, 1, None), AudioStreamRef("base", 1, 1, None), (), end, end,
+                    VideoToAudioTimeline(0, 0), VideoToAudioTimeline(0, 0), fill, AudioStrategy.REGIONAL,
+                    placement=PlacementPlan(Fraction(1), regions, ()),
+                )
+                timeline = Mock()
+                timeline.audio_coverage.return_value = AudioCoverage(48000, 0, 10 * 48000, None)
+                pieces = _pieces(request, timeline, 48000)
+                # No sub-millisecond piece remains. FLAC cannot store it.
+                self.assertEqual([(p.start, p.stop) for p in pieces],
+                                 [(2002, 20020), (20020, 40040), (40040, 200200)])
+
     def test_a_single_early_cut_does_not_set_the_tempo_of_a_long_film(self):
         for seed in range(20):
             rnd = random.Random(seed)
