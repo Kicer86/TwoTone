@@ -27,6 +27,7 @@ from .melt_common import (
     planned_video_duration_ms,
 )
 from .melt_plan import MeltTitlePlan
+from .regional_output import verify_regional_output
 from .source_aligner import AlignmentGroup, SourceAligner
 from .track_timeline import PreparationPlan, TrackTimeline, mkvmerge_preserves_start
 
@@ -44,6 +45,7 @@ class _StreamEntry(NamedTuple):
     name: str | None = None
     forced: bool | None = None
     default: bool | None = None
+    regional: bool = False
 
 
 class _PreparedStreams(NamedTuple):
@@ -256,6 +258,12 @@ class MeltPerformer:
                         if video_streams and preparation else None,
                         logger=self.logger,
                     )
+                    if any(entry.regional for entry in streams_list_sorted):
+                        verify_regional_output(
+                            staged_output.path, group, streams_list_sorted, preferred_audio,
+                            self.timeline, expected_duration_ms,
+                            chapters_file, chapter_shift,
+                        )
                     staged_output.commit()
 
                 self.logger.info("%s saved.", output)
@@ -500,7 +508,8 @@ class MeltPerformer:
                         audio_stream, desired_end_ms=decision.trim_end_ms,
                     )
 
-            entries.append(self._stream_entry("audio", output_stream, desired_start_ms))
+            entry = self._stream_entry("audio", output_stream, desired_start_ms)
+            entries.append(entry._replace(regional=path in group.placements))
         return entries
 
     def _prepare_subtitle_entries(
@@ -523,12 +532,13 @@ class MeltPerformer:
                     "subtitle",
                     subtitle_stream.ffprobe_stream_index,
                 )
-            entries.append(self._stream_entry(
+            entry = self._stream_entry(
                 "subtitle",
                 output_stream,
                 desired_start_ms,
                 output_metadata,
-            ))
+            )
+            entries.append(entry._replace(regional=subtitle_stream.path in group.placements))
         return entries
 
     def _group_context(
