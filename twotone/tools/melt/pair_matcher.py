@@ -427,6 +427,24 @@ class PairMatcher:
         if regional.local_edits:
             global_linear_fit = None
             unresolved_reason = unresolved_reason or "local sequence evidence of an internal edit"
+            # Only the two outside edges can be extended. Predict each from
+            # its own offset and the shared rate, never across a splice.
+            if regional.clock.tempo is not None and all(g.kind != "unresolved" for g in regional.gaps):
+                for edge, index in (("start", 0), ("end", -1)):
+                    region = regional.regions[index]
+                    if len(region.observations) < 3 or region.offset_ms is None:
+                        continue
+                    anchors = [(l, r) for l, r in region.observations
+                               if l in self.lhs.normalized_frames and r in self.rhs.normalized_frames]
+                    if len(anchors) < 2 or anchors[index] != region.observations[index]:
+                        continue
+                    extended = self.boundary_search.extrapolate_and_verify_global_linear(
+                        anchors, outer_edge=edge,
+                        prediction=(regional.clock.tempo, region.offset_ms),
+                    )
+                    pair = extended[index]
+                    if self.boundary_search.support.get(pair) == pair:
+                        regional = search.with_boundaries(regional, extended, {pair: pair})
 
         relation = (
             MappingRelation.GLOBAL_LINEAR

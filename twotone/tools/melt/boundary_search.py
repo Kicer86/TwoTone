@@ -46,11 +46,16 @@ class BoundarySearch:
     def extrapolate_and_verify_global_linear(
         self,
         matching_pairs: list[tuple[int, int]],
+        *,
+        outer_edge: str | None = None,
+        prediction: tuple[float, float] | None = None,
     ) -> list[tuple[int, int]]:
         """Extend certified global-linear pairs only through verified content.
 
         Callers pass pairs that already passed global-linear certification.
         The boundary predictor is fitted to these pairs' observed timestamps.
+        A supplied *prediction* is authoritative: its overlap is never snapped
+        to both video edges, because lengths may differ by a few pictures.
         """
         self.support.clear()
         result = sorted(matching_pairs)
@@ -60,7 +65,9 @@ class BoundarySearch:
         verify_context = self.comparison.build_boundary_verify_context(
             matching_pairs,
         )
-        prediction = matching_analysis.timestamp_predictor(result)
+        snap = prediction is None
+        if prediction is None:
+            prediction = matching_analysis.timestamp_predictor(result)
         if prediction is None:
             return result
         slope, intercept = prediction
@@ -74,12 +81,15 @@ class BoundarySearch:
             ("start", lhs_timestamps[0], rhs_timestamps[0], max),
             ("end", lhs_timestamps[-1], rhs_timestamps[-1], min),
         ):
+            if outer_edge is not None and edge != outer_edge:
+                continue
             # Project the video-edge overlap through the predictor; a small
             # residual at both edges maps the boundary edge-to-edge.
             lhs_time = inward(lhs_edge, (rhs_edge - intercept) / slope)
             rhs_time = slope * lhs_time + intercept
             if (
-                abs(lhs_time - lhs_edge) <= lhs_snap_tolerance_ms
+                snap
+                and abs(lhs_time - lhs_edge) <= lhs_snap_tolerance_ms
                 and abs(slope * lhs_edge + intercept - rhs_edge)
                 <= rhs_snap_tolerance_ms
             ):
