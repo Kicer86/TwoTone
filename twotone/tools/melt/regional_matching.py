@@ -79,15 +79,42 @@ def _spread(run: Times) -> Times:
     return tuple(bins.values())
 
 
+def _shared_rate(runs: tuple[Times, ...]) -> float | None:
+    """Median of within-run rates, weighted by the time each pair spans.
+
+    Timestamp rounding affects a rate in inverse proportion to its span. A
+    short run must not set the tempo used across a feature-length one.
+    """
+    rates: list[tuple[float, float]] = []
+    for run in runs:
+        # Divide the run's duration among its pairs. Otherwise the number
+        # of votes grows quadratically with the density of scene changes.
+        pairs = [((r2 - r1) / (l2 - l1), l2 - l1)
+                 for i, (l1, r1) in enumerate(run) for l2, r2 in run[i + 1:] if l2 > l1]
+        if pairs:
+            scale = (run[-1][0] - run[0][0]) / sum(span for _, span in pairs)
+            rates.extend((rate, span * scale) for rate, span in pairs)
+    half = sum(span for _, span in rates) / 2
+    covered = 0.0
+    for rate, span in sorted(rates):
+        covered += span
+        if covered >= half:
+            return rate
+    return None
+
+
 def fit_clock(runs: tuple[Times, ...], frame_ms: float) -> Clock:
     """Use all pairs on one run. Cross-check a shared rate on separated stretches."""
     samples = runs if len(runs) == 1 else tuple(map(_spread, runs))
-    rates = [fit[0] for run in samples if len(run) >= 2
-             and (fit := matching_analysis.timestamp_predictor(run)) is not None]
     unknown = (None,) * len(runs)
-    if not rates or min(rates) <= 0:
+    if len(runs) == 1:
+        fit = matching_analysis.timestamp_predictor(runs[0])
+        rate = fit[0] if fit else None
+    else:
+        rate = _shared_rate(samples)
+    if rate is None or rate <= 0:
         return Clock(None, unknown, None, "insufficient within-run timing evidence")
-    tempo = float(median(rates))
+    tempo = float(rate)
     offsets = tuple(float(median(r - tempo * l for l, r in run)) for run in samples)
     residual = max(abs(r - tempo * l - offset)
                    for run, offset in zip(runs, offsets) for l, r in run)

@@ -1,4 +1,5 @@
 import logging
+import random
 import unittest
 from dataclasses import replace
 from fractions import Fraction
@@ -6,7 +7,7 @@ from fractions import Fraction
 from twotone.tools.melt import mapping_validation
 from twotone.tools.melt.matching_analysis import Discontinuity
 from twotone.tools.melt.pair_matcher import MappingRelation, SegmentsMappingResult
-from twotone.tools.melt.regional_matching import Clock, Edge, Gap, Region, RegionalMapping
+from twotone.tools.melt.regional_matching import Clock, Edge, Gap, Region, RegionalMapping, fit_clock
 from twotone.tools.melt.regional_placement import plan_regions
 
 
@@ -35,6 +36,42 @@ def validate(match):
 
 
 class RegionalPlacementTest(unittest.TestCase):
+    def test_a_single_early_cut_does_not_set_the_tempo_of_a_long_film(self):
+        for seed in range(20):
+            rnd = random.Random(seed)
+            with self.subTest(seed=seed):
+                self._check_transfer([
+                    (stop, skipped, sorted({first, stop - 1, *rnd.sample(range(first, stop), (stop - first) // 500)}))
+                    for first, stop, skipped in ((0, 7500, 0), (7500, 150000, 50))
+                ])
+
+    def test_dense_short_run_does_not_outweigh_two_sparse_long_runs(self):
+        # The first five minutes supply more pairs than the following 48
+        # minutes combined. Weighting each pair by its span alone misses
+        # the end of the second region by 2.33 ms.
+        self._check_transfer([
+            (7500, 0, [0, 599, 1416, 1915, 2450, 2992, 3281, 3766, 4259, 5045, 5504, 5737, 6365, 6934, 7215, 7499]),
+            (45000, 50, [7500, 16416, 17922, 44999]),
+            (80000, 100, [45000, 70658, 72392, 79999]),
+        ])
+
+    def _check_transfer(self, spans):
+        # Exact matches of a 25 fps and a 23.976 fps transfer, as rounded by Matroska.
+        rate = Fraction(1001 * 25, 24000)
+        regions, runs = [], []
+        for stop, skipped, frames in spans:
+            def times(i):
+                return i * 40, round((i + skipped) * 40 * rate)
+
+            run = tuple(map(times, frames))
+            runs.append(run)
+            regions.append(Region(Edge(run[0], run[0], "observed", run[0]),
+                                  Edge(times(stop), run[-1], "observed", run[-1]), run, None))
+        clock = fit_clock(tuple(runs), 1000 / 24)
+        gaps = tuple(Gap("rhs_only", a.end.at_ms, b.start.at_ms) for a, b in zip(regions, regions[1:]))
+        evidence = RegionalMapping(tuple(regions), gaps, clock, (), None, local_edits=True)
+        self.assertEqual(len(plan_regions(evidence, ()).regions), len(spans))
+
     def test_confirmed_edits_form_separate_half_open_intervals(self):
         plan = validate(edited_mapping())
         self.assertEqual(plan.tempo, Fraction(1))
