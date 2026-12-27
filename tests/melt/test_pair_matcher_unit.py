@@ -1953,6 +1953,27 @@ class PairMatcherUnitTest(unittest.TestCase):
         with self._patch_entropy({"/l.png": 5.0, "/r.png": 5.0}):
             self.assertFalse(comparison.boundary_content_matches(ctx, 0, 0))
 
+    def test_boundary_crop_recovers_noisy_detail_but_rejects_a_shared_gradient(self):
+        rng = np.random.default_rng(16)
+        ramp = np.linspace(80, 140, 400)
+
+        def picture():
+            detail = cv.resize(rng.normal(0, 4, (32, 50)), (400, 256), interpolation=cv.INTER_CUBIC)
+            return ramp + detail
+
+        def transfer(image):
+            return (image + rng.normal(0, 8, image.shape)).astype(np.uint8)
+
+        source = picture()
+        original = transfer(source)
+        crop = cv.resize(source[:230, :360], (400, 256), interpolation=cv.INTER_LINEAR)
+        degraded = transfer(crop)
+        unrelated = transfer(picture())
+        matches = frame_comparison.FrameComparison._correlated_crop
+        for lhs, rhs in ((original, degraded), (degraded, original)):
+            self.assertTrue(matches(lhs, rhs))
+        self.assertFalse(matches(original, unrelated))
+
     def test_boundary_content_matches_rejects_missing_comparison_image(self):
         """A frame whose comparison image cannot be produced never verifies."""
         comparison = self._make_frame_comparison([0, 40], [0, 40])

@@ -451,7 +451,22 @@ class FrameComparison:
             for scale in WINDOW_SCALES:
                 size = (round(image.shape[1] * scale), round(image.shape[0] * scale))
                 crop = cv.resize(template, size, interpolation=cv.INTER_AREA)
-                if crop.std() and cv.matchTemplate(image, crop, cv.TM_CCOEFF_NORMED).max() >= 0.95:
+                if not crop.std():
+                    continue
+                _, score, _, (x, y) = cv.minMaxLoc(cv.matchTemplate(image, crop, cv.TM_CCOEFF_NORMED))
+                if score >= 0.95:
+                    return True
+                # Compression noise can dominate a fade with few keypoints.
+                # Recheck the same window one octave down. A common sky or
+                # brightness gradient alone must not establish a match.
+                window = image[y:y + size[1], x:x + size[0]]
+                small = cv.pyrDown(crop).astype(np.float32)
+                other = cv.pyrDown(window).astype(np.float32)
+                if not small.std() or cv.matchTemplate(other, small, cv.TM_CCOEFF_NORMED)[0, 0] < 0.95:
+                    continue
+                detail = small - cv.GaussianBlur(small, (0, 0), 4)
+                reference = other - cv.GaussianBlur(other, (0, 0), 4)
+                if detail.std() and cv.matchTemplate(reference, detail, cv.TM_CCOEFF_NORMED)[0, 0] >= 0.5:
                     return True
         return False
 
