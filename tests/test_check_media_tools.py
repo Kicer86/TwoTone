@@ -10,7 +10,7 @@ import zlib
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from parameterized import parameterized
 
@@ -100,11 +100,46 @@ class TestVerification(unittest.TestCase):
         def reject():
             raise checks.Mismatch("time", 1, 2, "packet 3")
 
-        checks.require_rejection("shift", "packet 3", reject)
+        confirm = Mock()
+        checks.require_rejection("shift", "packet 3", reject, confirm=confirm)
+        confirm.assert_called_once_with()
         with self.assertRaisesRegex(checks.Mismatch, "control: shift"):
-            checks.require_rejection("shift", "packet 0", reject)
+            checks.require_rejection("shift", "packet 0", reject, confirm=confirm)
         with self.assertRaisesRegex(checks.Mismatch, "accepted"):
-            checks.require_rejection("shift", "packet 3", lambda: None)
+            checks.require_rejection("shift", "packet 3", lambda: None, confirm=confirm)
+
+    @parameterized.expand([("missing_pts", None), ("two_packets", 43), ("negative", -21)])
+    def test_gap_control_requires_one_positive_access_unit(self, _name, delta):
+        source = _packets()
+        gap = [*source[:40], *source[41:]]
+        gap[40] = replace(gap[40], pts_ms=None if delta is None else source[40].pts_ms + delta)
+        with patch.object(checks, "read_packets", side_effect=[source, source, gap, gap]):
+            with self.assertRaises(checks.Mismatch):
+                checks.check_packet_gap(Mock(), 48000)
+
+    @parameterized.expand([("wrong_payload", {"payload": "wrong"}), ("extra_ms", {"pts_ms": -21 + 140})])
+    def test_shift_control_requires_exactly_two_extra_milliseconds(self, _name, change):
+        source = _packets()
+        shifted = [replace(packet, pts_ms=packet.pts_ms + 139) for packet in source]
+        shifted[0] = replace(shifted[0], **change)
+        with patch.object(checks, "read_packets", side_effect=[source, shifted]):
+            with self.assertRaises(checks.Mismatch):
+                checks.check_shifted_remux_control(Mock())
+
+    @parameterized.expand([("empty",), ("wrong_time",), ("wrong_picture",)])
+    def test_late_control_requires_following_pictures_at_original_times(self, error):
+        pictures = [checks.Picture(i, Fraction(i * 40), f"hash{i}") for i in range(100)]
+        bounded = [pictures[48], *pictures[69:74]]
+        late = [replace(pic, pts_ms=pic.pts_ms - 40) for pic in [pictures[48], *pictures[70:75]]]
+        if error == "empty":
+            late = late[:1]
+        elif error == "wrong_time":
+            late[1] = pictures[70]
+        else:
+            late[1] = replace(pictures[71], pts_ms=pictures[69].pts_ms)
+        with patch.object(checks, "_extract", side_effect=[pictures, bounded, late]):
+            with self.assertRaises(checks.Mismatch):
+                checks.check_extraction(Mock(), "mkv")
 
 
 class TestCommand(unittest.TestCase):

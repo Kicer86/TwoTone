@@ -35,7 +35,7 @@ import time
 import zlib
 from array import array
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import partial
 from itertools import zip_longest
@@ -126,13 +126,16 @@ def _off(observed: float | None, expected: float, limit: float) -> bool:
     return observed is None or abs(observed - expected) > limit + 1e-6
 
 
-def require_rejection(description: str, where: str, verify: Callable[[], object]) -> None:
-    """Fail unless *verify* reports its first divergence at *where*."""
+def require_rejection(
+    description: str, where: str, verify: Callable[[], object], *, confirm: Callable[[], object],
+) -> None:
+    """Require the first divergence at *where* and verify the injected defect itself."""
     try:
         verify()
     except Mismatch as error:
         if error.where != where:
             raise Mismatch(f"control: {description}", f"first divergence at {where}", str(error)) from error
+        confirm()
         return
     raise Mismatch(f"control: {description}", f"rejected at {where}", "accepted")
 
@@ -231,7 +234,9 @@ def _describe_frame(frame: tuple[float | None, int] | None) -> str:
     return f"{frame[1]} samples at {'an unknown time' if frame[0] is None else f'{frame[0]:.3f} ms'}"
 
 
-def verify_remux(source: Sequence[Packet], output: Sequence[Packet], shift_ms: int) -> int:
+def verify_remux(
+    source: Sequence[Packet], output: Sequence[Packet], shift_ms: int, *, limit_ms: float = ROUNDING_MS,
+) -> int:
     """Compare every packet as E2 does. Return the largest timestamp deviation."""
     _first_packet(source)
     largest = 0
@@ -249,18 +254,19 @@ def verify_remux(source: Sequence[Packet], output: Sequence[Packet], shift_ms: i
             raise Mismatch("packet timestamps", "known timestamps", (before.pts_ms, after.pts_ms), where)
         expected = round(before.pts_ms) + shift_ms
         deviation = round(after.pts_ms) - expected
-        if abs(deviation) > ROUNDING_MS:
+        if abs(deviation) > limit_ms:
             raise Mismatch("packet time after the remux", f"{expected} ms", f"{round(after.pts_ms)} ms", where)
         largest = max(largest, abs(deviation))
     return largest
 
 
-def verify_packet_clock(packets: Sequence[Packet], rate: int) -> float:
+def verify_packet_clock(packets: Sequence[Packet], rate: int, *, missing: int | None = None) -> float:
     """Require timestamps to follow the sample count. Return the largest deviation in ms."""
     largest = 0.0
     first = _first_packet(packets).pts_ms
     for index, packet in enumerate(packets):
-        expected = (first or 0) + index * ACCESS_UNIT * 1000 / rate
+        slot = index + 1 if missing is not None and index >= missing else index
+        expected = (first or 0) + slot * ACCESS_UNIT * 1000 / rate
         if first is None or _off(packet.pts_ms, expected, LACED_ROUNDING_MS):
             raise Mismatch(
                 "packet time on the sample clock", f"{expected:.3f} ms", f"{packet.pts_ms} ms", f"packet {index}",
@@ -302,7 +308,8 @@ def check_exposed_priming_control(tools: Toolbox) -> str:
     exposing = Toolbox(tools.paths, tools.directory, ["-flags2", "+skip_manual"])
     exposing.commands = tools.commands
     require_rejection("decoder that ignores the declared padding", "decoded frame 0",
-                      partial(check_reader, exposing, "mka"))
+                      partial(check_reader, exposing, "mka"),
+                      confirm=partial(verify_decoded_impulses, exposing, "aac_impulses.mka", 0, 0, 0))
     return "exposed priming rejected"
 
 
@@ -361,7 +368,8 @@ def check_shifted_remux_control(tools: Toolbox) -> str:
     _write_remux_source(tools, RATE)
     tools.run("mkvmerge", "-q", "-o", "shifted.mkv", "--disable-lacing", "--sync", "1:139", "source.mkv")
     source, output = read_packets(tools, "source.mkv"), read_packets(tools, "shifted.mkv")
-    require_rejection("remux shifted by an extra 2 ms", "packet 0", lambda: verify_remux(source, output, 137))
+    require_rejection("remux shifted by an extra 2 ms", "packet 0", partial(verify_remux, source, output, 137),
+                      confirm=partial(verify_remux, source, output, 139, limit_ms=0))
     return "2 ms shift rejected"
 
 
@@ -379,7 +387,8 @@ def check_packet_gap(tools: Toolbox, rate: int) -> str:
                 deviations.append(verify_packet_clock(packets, rate))
             else:
                 require_rejection(f"missing access unit in {path}", f"packet {missing}",
-                                  partial(verify_packet_clock, packets, rate))
+                                  partial(verify_packet_clock, packets, rate),
+                                  confirm=partial(verify_packet_clock, packets, rate, missing=missing))
     return f"rounding up to {max(deviations):.2f} ms, {ACCESS_UNIT * 1000 / rate:.2f} ms gap rejected"
 
 
@@ -443,8 +452,10 @@ def check_missing_picture(tools: Toolbox, delay_ms: int) -> str:
         verify_decoded_impulses(tools, path, (first or 0) + delay_ms, ACCESS_UNIT, FINAL_DISCARD, limit_ms)
     tools.ffmpeg("-i", "source.mkv", "-an", "-vf", "fps=25", "-c:v", "ffv1", "cfr.mkv")
     constant = _picture_hashes(tools, "cfr.mkv")
+    duplicate = replace(expected[missing - 1], pts_ms=Fraction(missing * FRAME_MS))
+    filled = [*expected[:missing], duplicate, *expected[missing:]]
     require_rejection("picture duplicated by a constant frame rate", f"picture {missing}",
-                      lambda: verify_pictures(expected, constant))
+                      partial(verify_pictures, expected, constant), confirm=partial(verify_pictures, filled, constant))
     return f"{2 * FRAME_MS} ms interval kept, constant frame rate rejected"
 
 
@@ -508,11 +519,13 @@ def check_extraction(tools: Toolbox, extension: str) -> str:
     witness, *bounded = _extract(tools, path, window, *seek)
     if witness not in sequential[1:wanted[0]]:
         raise Mismatch("first picture after the seek", f"one of pictures 1 to {wanted[0] - 1} at its own time", witness)
-    verify_pictures(sequential[wanted[0]:wanted[-1] + 1], bounded)
+    expected = sequential[wanted.start:wanted.stop]
+    verify_pictures(expected, bounded)
 
-    _, *late = _extract(tools, path, f"setpts=PTS-{FRAME_MS}/1000/TB,{window}", *seek)
+    late = _extract(tools, path, f"setpts=PTS-{FRAME_MS}/1000/TB,{window}", *seek)[1:]
+    following = [replace(sequential[i + 1], pts_ms=sequential[i].pts_ms) for i in wanted]
     require_rejection("correct times on the following pictures", "picture 0",
-                      lambda: verify_pictures(sequential[wanted[0]:wanted[-1] + 1], late))
+                      partial(verify_pictures, expected, late), confirm=partial(verify_pictures, following, late))
     return f"pictures {wanted[0]} to {wanted[-1]} match, seek starts at {witness.number}, one-frame error rejected"
 
 
