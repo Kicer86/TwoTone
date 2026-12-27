@@ -1904,6 +1904,20 @@ class PairMatcherUnitTest(unittest.TestCase):
         """Patch image entropy per comparison-image path."""
         return patch.object(image_utils, 'image_entropy', side_effect=lambda path: values[path])
 
+    def test_moving_crop_overlap_does_not_depend_on_crossing_the_boundary_cutoff(self):
+        comparison = self._make_frame_comparison([0, 40], [0, 40])
+        for calibration in (95.81684596105607, 96.0, 98.82079228465747):
+            with self.subTest(calibration=calibration), \
+                    patch.object(frame_comparison, "calculate_cutoff", return_value=calibration):
+                boundary = comparison.build_boundary_verify_context([])
+                self.assertTrue(boundary.check_overlap)
+                self.assertEqual(boundary.allow_correlated_crop, calibration > 96)
+                self.assertEqual(boundary.cutoff, 96)
+                interior = comparison.build_boundary_verify_context([], minimum_cutoff=16)
+                self.assertFalse(interior.check_overlap)
+                self.assertFalse(interior.allow_correlated_crop)
+                self.assertEqual(interior.cutoff, calibration if calibration <= 96 else 16)
+
     def test_boundary_content_matches_accepts_both_black(self):
         """Two low-entropy (black) boundary frames verify as a shared lead-in/out."""
         comparison = self._make_frame_comparison([0, 40], [0, 40])

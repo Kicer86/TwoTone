@@ -113,6 +113,7 @@ class BoundaryVerifyContext:
     cutoff: float
     verified_overlaps: set[tuple[int, int]] = field(default_factory=set)
     check_overlap: bool = False
+    allow_correlated_crop: bool = False
 
 
 def extracted_path(info: FrameInfo) -> str:
@@ -335,18 +336,21 @@ class FrameComparison:
             ),
             minimum_cutoff,
         )
-        # A permissive calibration on unrelated full frames must not
-        # enable boundary-only evidence in the interior false-pair check.
-        check_overlap = False
-        if cutoff > MIN_BOUNDARY_GAP_PHASH_CUTOFF:
-            check_overlap = minimum_cutoff == MIN_BOUNDARY_GAP_PHASH_CUTOFF
+        # A moving crop can need geometric verification on either side of
+        # the calibration threshold. Keep interior false-pair checks separate.
+        check_overlap = minimum_cutoff == MIN_BOUNDARY_GAP_PHASH_CUTOFF
+        noisy_calibration = cutoff > MIN_BOUNDARY_GAP_PHASH_CUTOFF
+        if noisy_calibration:
             cutoff = minimum_cutoff
         self.logger.debug(
             "Boundary verification cutoff: %.1f (calibrated on %d matched pair(s))",
             cutoff,
             len(usable_pairs),
         )
-        return BoundaryVerifyContext(lhs_side, rhs_side, phash, cutoff, check_overlap=check_overlap)
+        return BoundaryVerifyContext(
+            lhs_side, rhs_side, phash, cutoff, check_overlap=check_overlap,
+            allow_correlated_crop=check_overlap and noisy_calibration,
+        )
 
     def comparison_image(
         self,
@@ -435,7 +439,7 @@ class FrameComparison:
                     picture_geometry.describe(lhs, "sift"), picture_geometry.describe(rhs, "sift"),
                 )
                 supported = evidence is not None and evidence.distance <= MIN_PHASH_CUTOFF
-                if evidence is None and context.check_overlap and self.verify_geometry:
+                if evidence is None and context.allow_correlated_crop and self.verify_geometry:
                     # A blurred fade may lack keypoints. Require independent
                     # agreement across a large crop on the geometry-backed
                     # long-shot path. Never use this for interior vetoes.
