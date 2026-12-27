@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -268,16 +269,28 @@ def verify_packet_clock(packets: Sequence[Packet], rate: int) -> float:
     return largest
 
 
+def _without_discard_padding(data: bytes) -> bytes:
+    """Reproduce older writers on the fixed MKA fixture, preserving its cluster CRC."""
+    # The fixture has one cluster with a two-byte size and a leading CRC-32 element.
+    start = data.index(bytes.fromhex("1f43b675")) + 4
+    size = int.from_bytes(data[start:start + 2], "big")
+    if size >> 14 != 1 or data[start + 2:start + 4] != b"\xbf\x84":
+        raise CheckError("Unexpected cluster header in aac_impulses.mka")
+    end = start + 2 + (size & 0x3fff)
+    payload = data[start + 8:end]
+    # Replace the 576-sample DiscardPadding with a Void of equal size.
+    element = bytes.fromhex("75a28400b71b00")
+    if payload.count(element) != 1:
+        raise CheckError("Expected one DiscardPadding element in aac_impulses.mka")
+    payload = payload.replace(element, b"\xec\x85" + bytes(5))
+    return data[:start + 4] + zlib.crc32(payload).to_bytes(4, "little") + payload + data[end:]
+
+
 def check_reader(tools: Toolbox, extension: str, discard: int = FINAL_DISCARD) -> str:
     name = f"aac_impulses.{extension}"
     data = (STORED_MEDIA / name).read_bytes()
     if not discard:
-        # FFmpeg before 9.1 omits DiscardPadding. Turn the element, 576 samples
-        # in nanoseconds, into a Void element of the same size.
-        element = bytes.fromhex("75a28400b71b00")
-        if data.count(element) != 1:
-            raise CheckError(f"Expected one DiscardPadding element in {name}")
-        data = data.replace(element, b"\xec\x85" + bytes(5))
+        data = _without_discard_padding(data)
     (tools.directory / name).write_bytes(data)
     verify_padding(read_packets(tools, name), ACCESS_UNIT, discard)
     verify_decoded_impulses(tools, name, 0, ACCESS_UNIT, discard)

@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import zlib
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -117,6 +118,16 @@ class TestCommand(unittest.TestCase):
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             code = checks.main(["--work-dir", str(self.root), *args])
         return code, output.getvalue()
+
+    def test_removing_discard_padding_preserves_a_valid_cluster_checksum(self):
+        original = (checks.STORED_MEDIA / "aac_impulses.mka").read_bytes()
+        data = checks._without_discard_padding(original)
+        self.assertEqual(len(data), len(original))
+        self.assertNotIn(bytes.fromhex("75a28400b71b00"), data)
+        # Cues follow the cluster in the stored file.
+        cluster = data[data.index(bytes.fromhex("1f43b675")) + 6:data.rindex(bytes.fromhex("1c53bb6b"))]
+        self.assertEqual(cluster[:2], b"\xbf\x84")
+        self.assertEqual(int.from_bytes(cluster[2:6], "little"), zlib.crc32(cluster[6:]))
 
     @parameterized.expand([("mka",), ("mp4",)])
     def test_reports_a_decoder_that_exposes_priming(self, extension):
