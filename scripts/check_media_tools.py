@@ -51,6 +51,9 @@ IMPULSE_SOURCE = r"aevalsrc=eq(n\,960)+eq(n\,23040):s=48000:d=0.5"
 
 # Matroska stores milliseconds. The timestamps of two events are each rounded by up to 0.5 ms.
 ROUNDING_MS = 1.0
+# mkvmerge laces audio by default, which can move a packet by another millisecond.
+# A missing access unit is at least 10.7 ms at 96 kHz, well beyond both effects.
+LACED_ROUNDING_MS = 2.0
 
 
 class CheckError(Exception):
@@ -232,6 +235,20 @@ def verify_remux(source: Sequence[Packet], output: Sequence[Packet], shift_ms: i
     return largest
 
 
+def verify_packet_clock(packets: Sequence[Packet], rate: int) -> float:
+    """Require timestamps to follow the sample count. Return the largest deviation in ms."""
+    largest = 0.0
+    first = packets[0].pts_ms
+    for index, packet in enumerate(packets):
+        expected = (first or 0) + index * ACCESS_UNIT * 1000 / rate
+        if first is None or _off(packet.pts_ms, expected, LACED_ROUNDING_MS):
+            raise Mismatch(
+                "packet time on the sample clock", f"{expected:.3f} ms", f"{packet.pts_ms} ms", f"packet {index}",
+            )
+        largest = max(largest, abs((packet.pts_ms or 0) - expected))
+    return largest
+
+
 def check_reader(tools: Toolbox, extension: str, discard: int = FINAL_DISCARD) -> str:
     name = f"aac_impulses.{extension}"
     data = (STORED_MEDIA / name).read_bytes()
@@ -316,6 +333,24 @@ def check_shifted_remux_control(tools: Toolbox) -> str:
     return "2 ms shift rejected"
 
 
+def check_packet_gap(tools: Toolbox, rate: int) -> str:
+    """Tell timestamp rounding from a single missing access unit."""
+    missing = 40
+    _write_remux_source(tools, rate)
+    tools.ffmpeg("-i", "source.mkv", "-map", "0", "-c", "copy", "-bsf:a", rf"noise=drop=eq(n\,{missing})", "gap.mkv")
+    deviations = []
+    for name in ("source", "gap"):
+        tools.run("mkvmerge", "-q", "-o", f"{name}_remux.mkv", f"{name}.mkv")
+        for path in (f"{name}.mkv", f"{name}_remux.mkv"):
+            packets = read_packets(tools, path)
+            if name == "source":
+                deviations.append(verify_packet_clock(packets, rate))
+            else:
+                require_rejection(f"missing access unit in {path}", f"packet {missing}",
+                                  partial(verify_packet_clock, packets, rate))
+    return f"rounding up to {max(deviations):.2f} ms, {ACCESS_UNIT * 1000 / rate:.2f} ms gap rejected"
+
+
 # --- Command -----------------------------------------------------------------
 
 Case = Callable[[Toolbox], str]
@@ -334,6 +369,7 @@ CASES: dict[str, Case] = {
         for rate in (44100, 48000, 96000) for lacing in (True, False)
     },
     "remux-control": check_shifted_remux_control,
+    **{f"packet-gap-{rate}": partial(check_packet_gap, rate=rate) for rate in (44100, 48000, 96000)},
 }
 
 

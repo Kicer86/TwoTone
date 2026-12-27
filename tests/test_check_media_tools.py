@@ -63,6 +63,16 @@ class TestVerification(unittest.TestCase):
         source = _packets()
         self._assert_mismatch("packet 59", checks.verify_remux, source, source[:-1], 0)
 
+    @parameterized.expand([(44100,), (48000,), (96000,)])
+    def test_packet_clock_separates_rounding_from_one_missing_packet(self, rate):
+        packets = _packets(rate=rate)
+        self.assertLessEqual(checks.verify_packet_clock(packets, rate), 1)
+        error = self._assert_mismatch(
+            "packet 40", checks.verify_packet_clock, packets[:40] + packets[41:], rate,
+        )
+        expected, observed = (float(value.split()[0]) for value in (error.expected, error.observed))
+        self.assertAlmostEqual(observed - expected, 1024000 / rate, delta=1)
+
     def test_padding_is_only_accepted_on_the_outer_packets(self):
         packets = _packets()
         checks.verify_padding(packets, 1024, 576)
