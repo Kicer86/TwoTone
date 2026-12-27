@@ -509,7 +509,9 @@ def run_twotone(tool: str, tool_options: list[str] | None = None, global_options
         global_options.extend(["--validate-inputs", "off"])
 
     try:
-        twotone.twotone.execute([*global_options, tool, *tool_options])
+        # An installed Bash completion would trigger git describe and possibly rewrite the user's file.
+        with patch.object(twotone.twotone, "_get_completion_dir", return_value=wd):
+            twotone.twotone.execute([*global_options, tool, *tool_options])
     finally:
         shutil.rmtree(wd, ignore_errors=True)
 
