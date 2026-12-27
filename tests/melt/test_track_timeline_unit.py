@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from common import run_ffmpeg
 from parameterized import parameterized
 
-from melt.helpers import MeltComponentFactories, _FAKE_PROCESS_OK
+from melt.helpers import MeltComponentFactories, _FAKE_PROCESS_OK, decoded_sample_times_ms
 from twotone.tools.melt.melt_common import AudioStreamRef, VideoStreamRef
 from twotone.tools.melt.track_timeline import AudioCoverage, TrackTimeline
 from twotone.tools.utils import media_analysis, process_utils, video_utils
@@ -501,18 +501,9 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
                 ]))
                 peak = max(range(len(samples)), key=lambda i: abs(samples[i]))
                 self.assertGreater(abs(samples[peak]), 1000)
-                decoded = json.loads(subprocess.check_output([
-                    "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_frames",
-                    "-show_entries", "frame=pts_time,nb_samples", "-of", "json", path,
-                ]))["frames"]
-                self.assertEqual(len(samples), sum(frame["nb_samples"] for frame in decoded))
+                times = decoded_sample_times_ms(path, 0, 48000, len(samples))
                 video = timeline.stream_start_offset_ms(timeline.stream_info(path, "video", 0))
-                for frame in decoded:
-                    if peak < frame["nb_samples"]:
-                        break
-                    peak -= frame["nb_samples"]
-                audio = float(frame["pts_time"]) * 1000
-                self.assertAlmostEqual(audio - video + peak / 48, 500 + delay_ms, delta=1)
+                self.assertAlmostEqual(times[peak] - video, 500 + delay_ms, delta=1)
         run_ffmpeg(["-i", source, "-an", "-vf", "fps=25", "-c:v", "ffv1", cfr], expected_path=cfr)
         duplicates = [row[-1] for row in pictures(cfr)]
         self.assertEqual(len(duplicates), 75)

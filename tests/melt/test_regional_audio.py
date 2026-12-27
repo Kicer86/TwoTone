@@ -7,7 +7,7 @@ from unittest.mock import patch
 import numpy as np
 from scipy.io import wavfile
 
-from melt.helpers import MeltComponentFactories
+from melt.helpers import MeltComponentFactories, decoded_sample_times_ms
 from melt.test_regional_placement_unit import edited_mapping, validate
 from twotone.tools.melt.melt_common import AudioStreamRef, VideoStreamRef
 from twotone.tools.melt.source_aligner import AlignmentGroup
@@ -81,5 +81,6 @@ class RegionalAudioTest(MeltComponentFactories, unittest.TestCase):
         # duplicated samples or unintended base audio in shared intervals.
         peaks = np.flatnonzero(np.abs(samples) > 0.1)
         groups = np.split(peaks, np.flatnonzero(np.diff(peaks) > rate // 100) + 1)
-        actual = [result.timeline_start_ms + g[np.argmax(np.abs(samples[g]))] * 1000 / rate for g in groups if len(g)]
+        times = decoded_sample_times_ms(result.stream.path, 0, rate, len(samples))
+        actual = [result.timeline_start_ms + times[g[np.argmax(np.abs(samples[g]))]] for g in groups if len(g)]
         np.testing.assert_allclose(actual, sorted(expected), atol=1.5)

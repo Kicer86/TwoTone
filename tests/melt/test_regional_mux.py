@@ -9,7 +9,7 @@ import numpy as np
 from parameterized import parameterized
 from scipy.io import wavfile
 
-from melt.helpers import MeltComponentFactories
+from melt.helpers import MeltComponentFactories, decoded_sample_times_ms
 from twotone.tools.melt.melt_common import AttachmentRef, AudioStreamRef, MeltInputFiles, SubtitleStreamRef, VideoStreamRef
 from twotone.tools.melt.melt_plan import MeltGroupPlan, MeltTitlePlan
 from twotone.tools.melt.melt_performer import _PreparedStreams, _StreamEntry
@@ -192,9 +192,10 @@ class RegionalMuxTest(MeltComponentFactories, unittest.TestCase):
         audio_data = np.frombuffer(subprocess.check_output([
             "ffmpeg", "-v", "error", "-i", str(output), "-map", "0:a:1", "-f", "f32le", "-",
         ]), dtype="<f4")
-        peaks = np.flatnonzero(np.abs(audio_data) > 0.1)
-        self.assertTrue(all(np.min(abs(peaks - pos * 48)) <= 48 for pos in expected_peaks))
-        self.assertTrue(all(min(abs(p - pos * 48) for pos in expected_peaks) <= 48 for p in peaks))
+        times = decoded_sample_times_ms(str(output), 1, 48000, len(audio_data))
+        peaks = times[np.abs(audio_data) > 0.1]
+        self.assertTrue(all(np.min(abs(peaks - pos)) <= 1 for pos in expected_peaks))
+        self.assertTrue(all(min(abs(p - pos) for pos in expected_peaks) <= 1 for p in peaks))
 
         # A mux can have the correct duration and counts but misplaced
         # chapters or audio. Do not replace the existing verified file.

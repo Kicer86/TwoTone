@@ -1,6 +1,8 @@
 
+import json
 import logging
 import os
+import subprocess
 import tempfile
 import types
 from collections.abc import Callable, Iterator
@@ -9,6 +11,8 @@ from functools import partial
 from itertools import permutations
 from pathlib import Path
 from typing import Any, Protocol
+
+import numpy as np
 
 from common import (
     FileCache,
@@ -58,6 +62,28 @@ _PAN_AND_SCAN_SEGMENTS = (
     _PanAndScanSegment("10189155-hd_1920_1080_25fps.mp4", 0.0, 6.0, 0.5),
     _PanAndScanSegment("Grass - 66810.mp4", 0.0, 6.0, 0.15),
 )
+
+
+def decoded_sample_times_ms(path: str, audio_index: int, rate: int, sample_count: int) -> np.ndarray:
+    """Presentation time of each mono PCM sample in a short impulse fixture.
+
+    Some decoders expose AAC priming at negative PTS, others remove it.
+    Measure from each decoded frame so real offsets and steps remain visible.
+    """
+    probe = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", f"a:{audio_index}", "-show_frames", "-show_streams",
+        "-show_entries", "frame=pts_time,nb_samples:stream=sample_rate,channels", "-of", "json", path,
+    ]))
+    stream, = probe["streams"]
+    if int(stream["sample_rate"]) != rate or stream["channels"] != 1:
+        raise AssertionError(f"Expected mono audio at {rate} Hz, got {stream}")
+    times = np.concatenate([
+        float(frame["pts_time"]) * 1000 + np.arange(frame["nb_samples"]) * 1000 / rate
+        for frame in probe["frames"]
+    ])
+    if len(times) != sample_count:
+        raise AssertionError(f"Decoded {sample_count} samples but ffprobe reported {len(times)}")
+    return times
 
 
 def normalize(obj):
