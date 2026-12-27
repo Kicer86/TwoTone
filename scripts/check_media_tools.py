@@ -12,7 +12,8 @@ positions of impulses and the 1024-sample AAC access unit. Controls feed known
 incompatible results to the same verification and fail if it accepts them.
 
 ``reader`` cases decode the stored files in tests/media/toolchain, so only the
-installed decoder can change their result. They were written by FFmpeg 9.1:
+installed decoder can change their result. All other cases also exercise the
+installed encoders and muxers. The stored files were written by FFmpeg 9.1:
 
     ffmpeg -f lavfi -i "aevalsrc=eq(n\\,960)+eq(n\\,23040):s=48000:d=0.5" -c:a aac -b:a 32k
         -fflags +bitexact -flags +bitexact -map_metadata -1 aac_impulses.{mka,mp4}
@@ -46,6 +47,7 @@ RATE = 48000
 SAMPLES = 24000
 FINAL_DISCARD = 576
 IMPULSES = (960, 23040)
+IMPULSE_SOURCE = r"aevalsrc=eq(n\,960)+eq(n\,23040):s=48000:d=0.5"
 
 # Matroska stores milliseconds. The timestamps of two events are each rounded by up to 0.5 ms.
 ROUNDING_MS = 1.0
@@ -232,6 +234,36 @@ def check_exposed_priming_control(tools: Toolbox) -> str:
     return "exposed priming rejected"
 
 
+def check_round_trip(tools: Toolbox, extension: str, offset_ms: int) -> str:
+    """Encode impulses *offset_ms* after the first picture and find them again."""
+    path = f"offset.{extension}"
+    video_start, audio_start = max(0, -offset_ms), max(0, offset_ms)
+    tools.ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=0.8", "-f", "lavfi", "-i", IMPULSE_SOURCE,
+        "-filter_complex",
+        f"[0:v]setpts=PTS+{video_start}/1000/TB[v];[1:a]asetpts=PTS+{audio_start}/1000/TB[a]",
+        "-map", "[v]", "-map", "[a]", "-fps_mode", "passthrough",
+        "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p", "-c:a", "aac",
+        # Keep edit lists exact to the sample.
+        *(["-movie_timescale", str(RATE)] if extension == "mp4" else []), path,
+    )
+    pictures = tools.probe(path, "frames", "frame=pts_time", "-select_streams", "v:0")
+    first_picture = _ms(pictures[0].get("pts_time"))
+    if first_picture is None or len(pictures) != 20:
+        raise Mismatch(f"pictures in {path}", "20 pictures with a known start", (len(pictures), first_picture))
+    packets = read_packets(tools, path)
+    if extension == "mp4" and offset_ms > 0 and packets[0].skip == 0:
+        # The MP4 muxer declares no edit for the priming of a delayed track.
+        # All 25 access units then remain playable, with the impulses in place.
+        verify_padding(packets, 0, 0)
+        skip = discard = 0
+    else:
+        skip, discard = ACCESS_UNIT, FINAL_DISCARD
+        verify_padding(packets, skip, discard)
+    verify_decoded_impulses(tools, path, first_picture + offset_ms, skip, discard)
+    return f"impulses at {offset_ms:+d} ms from the video, skip {skip}, discard {discard}"
+
+
 # --- Command -----------------------------------------------------------------
 
 Case = Callable[[Toolbox], str]
@@ -241,6 +273,10 @@ CASES: dict[str, Case] = {
     "reader-mp4": partial(check_reader, extension="mp4"),
     "reader-mka-without-discard": partial(check_reader, extension="mka", discard=0),
     "reader-control": check_exposed_priming_control,
+    **{
+        f"aac-{extension}{offset:+d}ms": partial(check_round_trip, extension=extension, offset_ms=offset)
+        for extension in ("mp4", "mkv") for offset in (0, 240, -240)
+    },
 }
 
 
