@@ -468,13 +468,14 @@ def write_srt_subtitle(
 def run_ffmpeg(args: list[str], expected_path: str | None = None):
     """Run ffmpeg with *args* and raise on failure or missing output."""
     status = process_utils.start_process("ffmpeg", args)
-    if os.environ.get("TWOTONE_TEST_CACHE_DIR"):
+    cache_dir = os.environ.get("TWOTONE_TEST_CACHE_DIR")
+    if cache_dir and Path(args[-1]).is_relative_to(cache_dir):
         settings = " ".join(
             f"{option} {value}" for option, value in zip(args, args[1:])
             if option.startswith(("-c:", "-threads")) or option in ("-c", "-crf", "-preset", "-pix_fmt")
         )
         threads = re.findall(r"\b\w*threads=\d+", status.stderr)
-        print(f"Fixture {os.path.basename(args[-1])}: {settings} {' '.join(threads)}", flush=True)
+        print(f"Fixture {os.path.basename(args[-1])}: {settings} {' '.join(threads)}".rstrip(), flush=True)
     if status.returncode != 0:
         raise RuntimeError(f"ffmpeg failed: {status.stderr}")
     if expected_path and not os.path.exists(expected_path):

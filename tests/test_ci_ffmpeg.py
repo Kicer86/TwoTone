@@ -1,12 +1,14 @@
 import importlib.util
+import io
 import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from common import FileCache
+from common import FileCache, run_ffmpeg
 
 _SPEC = importlib.util.spec_from_file_location("ci_ffmpeg", Path(__file__).parents[1] / "scripts" / "ci_ffmpeg.py")
 assert _SPEC is not None and _SPEC.loader is not None
@@ -75,3 +77,17 @@ class TestToolchain(unittest.TestCase):
             self.assertEqual(paths[0], paths[1])
             self.assertNotEqual(paths[0], paths[2])
             self.assertEqual(generate.call_count, 2)
+
+    def test_only_cached_fixtures_report_encoder_settings(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "fixtures"
+            with (
+                patch.dict(os.environ, TWOTONE_TEST_CACHE_DIR=str(cache)),
+                patch("common.process_utils.start_process", return_value=Mock(returncode=0, stderr="threads=4")),
+                redirect_stdout(output),
+            ):
+                run_ffmpeg(["-c:v", "libx264", str(cache / "TwoToneTests" / "sample.mp4")])
+                for track in (0, 1):
+                    run_ffmpeg(["-c:a", "pcm_s16le", str(Path(tmp) / f"track_{track}.wav")])
+        self.assertEqual(output.getvalue().splitlines(), ["Fixture sample.mp4: -c:v libx264 threads=4"])
