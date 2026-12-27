@@ -236,6 +236,10 @@ class MeltPerformer:
                     self.logger.info("Generating file: %s", self._display_path(output))
 
                     regional = any(entry.regional for entry in streams_list_sorted)
+                    if any(entry.regional and entry.stream_type == "audio" for entry in streams_list_sorted):
+                        # Give each AAC packet its own timestamp. Older demuxers
+                        # accumulate rounding error within a Matroska lace.
+                        generation_args.append("--disable-lacing")
                     if regional:
                         # Keep the UID warning recognizable regardless of the user's locale.
                         generation_args.extend(["--ui-language", "en_US"])
