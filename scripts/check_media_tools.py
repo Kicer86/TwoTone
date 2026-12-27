@@ -383,6 +383,50 @@ def verify_pictures(expected: Sequence[Picture], observed: Sequence[Picture]) ->
                            wanted or "no picture", actual or "no picture", f"picture {index}")
 
 
+def _picture_hashes(tools: Toolbox, path: str) -> list[Picture]:
+    """Presentation times relative to the first picture, without numbers."""
+    rows = [
+        line.split(",")
+        for line in tools.ffmpeg(
+            "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-enc_time_base:v", "1/1000",
+            "-f", "framemd5", "-",
+        ).decode().splitlines()
+        if not line.startswith("#")
+    ]
+    origin = int(rows[0][2])
+    return [Picture(None, Fraction(int(row[2]) - origin), row[5].strip()) for row in rows]
+
+
+def check_missing_picture(tools: Toolbox, delay_ms: int) -> str:
+    """A missing picture is a longer interval, not a timestamp error or a shift."""
+    missing, count = 25, 75
+    tools.ffmpeg(
+        "-f", "lavfi", "-i", f"testsrc2=s=128x96:r=25:d={count // 25}", "-f", "lavfi", "-i", IMPULSE_SOURCE,
+        "-vf", rf"select=not(eq(n\,{missing}))", "-fps_mode", "passthrough",
+        "-af", f"asetpts=PTS+{delay_ms}/1000/TB", "-c:v", "ffv1", "-c:a", "aac", "source.mkv",
+    )
+    tools.ffmpeg("-i", "source.mkv", "-map", "0", "-c", "copy", "copy.mkv")
+    tools.run("mkvmerge", "-q", "-o", "remux.mkv", "source.mkv")
+    source = _picture_hashes(tools, "source.mkv")
+    if len({picture.digest for picture in source}) != count - 1:
+        raise Mismatch("distinct source pictures", count - 1, len({picture.digest for picture in source}))
+    expected = [
+        Picture(None, Fraction(slot * FRAME_MS), picture.digest)
+        for slot, picture in zip((slot for slot in range(count) if slot != missing), source)
+    ]
+    for path, limit_ms in (
+        ("source.mkv", ROUNDING_MS), ("copy.mkv", ROUNDING_MS), ("remux.mkv", LACED_ROUNDING_MS),
+    ):
+        verify_pictures(expected, _picture_hashes(tools, path))
+        first = _ms(tools.probe(path, "frames", "frame=pts_time", "-select_streams", "v:0")[0].get("pts_time"))
+        verify_decoded_impulses(tools, path, (first or 0) + delay_ms, ACCESS_UNIT, FINAL_DISCARD, limit_ms)
+    tools.ffmpeg("-i", "source.mkv", "-an", "-vf", "fps=25", "-c:v", "ffv1", "cfr.mkv")
+    constant = _picture_hashes(tools, "cfr.mkv")
+    require_rejection("picture duplicated by a constant frame rate", f"picture {missing}",
+                      lambda: verify_pictures(expected, constant))
+    return f"{2 * FRAME_MS} ms interval kept, constant frame rate rejected"
+
+
 def _extract(tools: Toolbox, path: str, filters: str, *seek: str) -> list[Picture]:
     """Decode with the options melt uses and read each picture's own number."""
     stats = tools.directory / "pictures.txt"
@@ -459,6 +503,7 @@ CASES: dict[str, Case] = {
     },
     "remux-control": check_shifted_remux_control,
     **{f"packet-gap-{rate}": partial(check_packet_gap, rate=rate) for rate in (44100, 48000, 96000)},
+    **{f"missing-picture+{delay}ms": partial(check_missing_picture, delay_ms=delay) for delay in (0, 250)},
     **{f"extraction-{extension}": partial(check_extraction, extension=extension) for extension in ("mp4", "mkv")},
 }
 
