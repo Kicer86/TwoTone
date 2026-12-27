@@ -109,13 +109,27 @@ def _selected_uids(group: MeltGroupPlan, entries: Sequence["_StreamEntry"]) -> l
     return uids
 
 
-def only_uid_reassignments(
-    status: process_utils.ProcessResult, group: MeltGroupPlan, entries: Sequence["_StreamEntry"],
-) -> bool:
+def uid_reassignments(group: MeltGroupPlan, entries: Sequence["_StreamEntry"]) -> dict[int, int]:
+    counts = Counter(uid for uid in _selected_uids(group, entries) if uid)
+    return {uid: count - 1 for uid, count in counts.items() if count > 1}
+
+
+def uid_warning_language() -> list[str]:
+    """Use the English identifier advertised by this mkvmerge build."""
+    result = process_utils.start_process("mkvmerge", ["--ui-language", "list"])
+    process_utils.raise_on_error(result)
+    for line in result.stdout.splitlines():
+        code, _, name = line.strip().partition(" ")
+        if name.strip() == "(English)":
+            return ["--ui-language", code]
+    # Keep the default language. Unrecognized warnings still block publication.
+    return []
+
+
+def only_uid_reassignments(status: process_utils.ProcessResult, expected: dict[int, int]) -> bool:
     """Accept exit 1 only for exactly the collisions among the selected original tracks."""
     if status.stderr.strip():
         return False
-    expected = Counter(uid for uid in _selected_uids(group, entries) if uid)
     warnings: Counter[int] = Counter()
     for line in status.stdout.splitlines():
         if line.startswith("Warning:"):
@@ -126,7 +140,7 @@ def only_uid_reassignments(
             if not match:
                 return False
             warnings[int(match[1])] += 1
-    return bool(warnings) and warnings == {uid: count - 1 for uid, count in expected.items() if count > 1}
+    return bool(warnings) and warnings == expected
 
 
 def verify_regional_output(

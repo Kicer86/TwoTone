@@ -27,7 +27,7 @@ from .melt_common import (
     planned_video_duration_ms,
 )
 from .melt_plan import MeltTitlePlan
-from .regional_output import only_uid_reassignments, verify_regional_output
+from .regional_output import only_uid_reassignments, uid_reassignments, uid_warning_language, verify_regional_output
 from .source_aligner import AlignmentGroup, SourceAligner
 from .track_timeline import PreparationPlan, TrackTimeline, mkvmerge_preserves_start
 
@@ -240,13 +240,13 @@ class MeltPerformer:
                         # Give each AAC packet its own timestamp. Older demuxers
                         # accumulate rounding error within a Matroska lace.
                         generation_args.append("--disable-lacing")
-                    if regional:
-                        # Keep the UID warning recognizable regardless of the user's locale.
-                        generation_args.extend(["--ui-language", "en_US"])
+                    collisions = uid_reassignments(group, streams_list_sorted) if regional else {}
+                    if collisions:
+                        generation_args.extend(uid_warning_language())
                     status = process_utils.start_process(
                         "mkvmerge", generation_args, show_progress=True, logger=self.logger,
                     )
-                    if regional and status.returncode == 1 and only_uid_reassignments(status, group, streams_list_sorted):
+                    if collisions and status.returncode == 1 and only_uid_reassignments(status, collisions):
                         self.logger.warning("mkvmerge reassigned duplicate track UIDs. Verifying output tracks.")
                     else:
                         process_utils.raise_on_error(status)

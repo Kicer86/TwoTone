@@ -108,10 +108,17 @@ class RegionalMuxTest(MeltComponentFactories, unittest.TestCase):
         warning = ("Warning: 'two.mkv': Could not keep a track's UID 1 because it is already allocated "
                    "for another track. A new random UID will be allocated automatically.")
         status = process_utils.ProcessResult(1, warning + "\nWarning: damaged input", "")
-        with patch.object(performer, "_prepare_stream_entries", return_value=prepared), \
-             patch.object(process_utils, "start_process", return_value=status), \
-             self.assertRaisesRegex(RuntimeError, "damaged input"):
-            performer.process_duplicates([MeltTitlePlan("test", (group,))])
+        for language in ("en", "en_US"):
+            # MKVToolNix 71 on Windows advertises "en". Unix builds use "en_US".
+            languages = process_utils.ProcessResult(0, f"  {language} (English)\n  pl_PL (Polish)\n", "")
+            with self.subTest(language=language), \
+                 patch.object(performer, "_prepare_stream_entries", return_value=prepared), \
+                 patch.object(process_utils, "start_process", side_effect=[languages, status]) as run:
+                with self.assertRaisesRegex(RuntimeError, "damaged input"):
+                    performer.process_duplicates([MeltTitlePlan("test", (group,))])
+                self.assertEqual(run.call_args_list[0].args, ("mkvmerge", ["--ui-language", "list"]))
+                args = run.call_args.args[1]
+                self.assertEqual(args[args.index("--ui-language") + 1], language)
 
         details[paths[0]]["tracks"]["audio"][0]["uid"] = 12345
         with self.assertRaisesRegex(RuntimeError, "Unexpected selected track"):
