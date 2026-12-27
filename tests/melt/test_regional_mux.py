@@ -159,7 +159,8 @@ class RegionalMuxTest(MeltComponentFactories, unittest.TestCase):
         long = frames[:75] + frames[150:] + frames[75:150]
         base = media("base", long if reverse else short, [
             "-i", str(root / "chapters.txt"), "-map_chapters", "2", "-attach", str(root / "cover.png"),
-            "-metadata:s:t", "mimetype=image/png",
+            # FFmpeg can retain the full Windows path, which mkvmerge strips on remux.
+            "-metadata:s:t", "filename=cover.png", "-metadata:s:t", "mimetype=image/png",
         ])
         source = media("source", short if reverse else long, ["-i", str(root / "source.srt")])
         details = {}
@@ -183,6 +184,7 @@ class RegionalMuxTest(MeltComponentFactories, unittest.TestCase):
 
         data = video_utils.get_video_full_info_mkvmerge(str(output))
         self.assertEqual(len(data["attachments"]), 1)
+        self.assertEqual(data["attachments"][0]["file_name"], "cover.png")
         self.assertEqual(data["chapters"][0]["num_entries"], 1)
         self.assertEqual([(t["properties"]["language"], t["properties"]["default_track"])
                           for t in data["tracks"][1:]], [("eng", True), ("pol", False), ("pol", False)])
