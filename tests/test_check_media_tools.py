@@ -119,6 +119,29 @@ class TestCommand(unittest.TestCase):
             code = checks.main(["--work-dir", str(self.root), *args])
         return code, output.getvalue()
 
+    @parameterized.expand([
+        ("sequential", (), [0, 1], [0, 2], 1),
+        ("seek_origin", ("-ss", "2.76"), [48, 69], [1, 21], 0),
+        ("seek_target", ("-ss", "2.76"), [48, 69], [0, 20], 1),
+    ])
+    def test_correct_images_and_times_cannot_hide_wrong_input_ordinals(self, _name, seek, numbers, ordinals, wrong):
+        tools = checks.Toolbox({}, self.root)
+
+        def decode(*args):
+            fmt = args[args.index("-stats_enc_pre_fmt:v:0") + 1]
+            stats = [fmt.format(ni=ordinal, pts=number * 40, tb="1/1000")
+                     for number, ordinal in zip(numbers, ordinals)]
+            (self.root / "pictures.txt").write_text("\n".join(stats))
+            return b"".join(
+                b"".join(bytes([255 if number & (1 << bit) else 0]) * 16 for bit in range(8)) * 64
+                for number in numbers
+            )
+
+        with patch.object(tools, "ffmpeg", side_effect=decode):
+            with self.assertRaisesRegex(checks.Mismatch, "input ordinal") as failure:
+                checks._extract(tools, "numbered.mkv", "null", *seek)
+            self.assertEqual(failure.exception.where, f"picture {wrong}")
+
     def test_removing_discard_padding_preserves_a_valid_cluster_checksum(self):
         original = (checks.STORED_MEDIA / "aac_impulses.mka").read_bytes()
         data = checks._without_discard_padding(original)

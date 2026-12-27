@@ -455,19 +455,29 @@ def _extract(tools: Toolbox, path: str, filters: str, *seek: str) -> list[Pictur
     raw = tools.ffmpeg(
         "-xerror", *seek, "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough",
         "-enc_time_base:v:0", "filter", "-vf", filters,
-        "-stats_enc_pre:v:0", stats.name, "-stats_enc_pre_fmt:v:0", "{pts} {tb}",
+        "-stats_enc_pre:v:0", stats.name, "-stats_enc_pre_fmt:v:0", "{ni} {pts} {tb}",
         "-pix_fmt", "gray", "-f", "rawvideo", "-",
     )
-    times = [int(pts) * Fraction(base) * 1000 for pts, base in map(str.split, stats.read_text().splitlines())]
+    rows = stats.read_text().splitlines()
     size = PICTURE_WIDTH * PICTURE_HEIGHT
-    if len(raw) != size * len(times):
-        raise Mismatch(f"picture bytes from {path}", size * len(times), len(raw))
+    if len(raw) != size * len(rows):
+        raise Mismatch(f"picture bytes from {path}", size * len(rows), len(raw))
     pictures = []
     stripe = PICTURE_WIDTH // STRIPES
-    for index, pts_ms in enumerate(times):
+    origin = 0
+    for index, line in enumerate(rows):
+        ordinal, pts, base = line.split()
+        pts_ms = int(pts) * Fraction(base) * 1000
         image = raw[index * size:(index + 1) * size]
         row = image[size // 2:size // 2 + PICTURE_WIDTH]
         number = sum((row[bit * stripe + stripe // 2] > 127) << bit for bit in range(STRIPES))
+        # Both seek filters keep the first decoded picture. Its stripes give
+        # the absolute origin independently of FFmpeg's local input ordinal.
+        if seek and index == 0:
+            origin = number
+        if int(ordinal) != number - origin:
+            raise Mismatch(f"input ordinal of picture {number} in {path}", number - origin,
+                           int(ordinal), f"picture {index}")
         pictures.append(Picture(number, pts_ms, hashlib.sha256(image).hexdigest()))
     return pictures
 
@@ -494,12 +504,13 @@ def check_extraction(tools: Toolbox, extension: str) -> str:
     start, stop = wanted[0] * FRAME_MS / 1000, wanted[-1] * FRAME_MS / 1000
     selection = rf"between(t\,{start - 0.001:.3f}\,{stop + 0.001:.3f})"
     seek = ("-ss", f"{start:.3f}", "-noaccurate_seek", "-copyts", "-start_at_zero")
-    witness, *bounded = _extract(tools, path, rf"select='eq(n\,0)+{selection}'", *seek)
+    window = rf"select='eq(n\,0)+{selection}'"
+    witness, *bounded = _extract(tools, path, window, *seek)
     if witness not in sequential[1:wanted[0]]:
         raise Mismatch("first picture after the seek", f"one of pictures 1 to {wanted[0] - 1} at its own time", witness)
     verify_pictures(sequential[wanted[0]:wanted[-1] + 1], bounded)
 
-    late = _extract(tools, path, f"setpts=PTS-{FRAME_MS}/1000/TB,select='{selection}'", *seek)
+    _, *late = _extract(tools, path, f"setpts=PTS-{FRAME_MS}/1000/TB,{window}", *seek)
     require_rejection("correct times on the following pictures", "picture 0",
                       lambda: verify_pictures(sequential[wanted[0]:wanted[-1] + 1], late))
     return f"pictures {wanted[0]} to {wanted[-1]} match, seek starts at {witness.number}, one-frame error rejected"
