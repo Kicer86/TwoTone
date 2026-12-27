@@ -38,6 +38,31 @@ class TestVerification(unittest.TestCase):
         self.assertEqual(caught.exception.where, where)
         return caught.exception
 
+    def test_remux_accepts_one_millisecond_and_reports_the_first_larger_error(self):
+        source = _packets()
+        output = [replace(packet, pts_ms=packet.pts_ms + 137) for packet in source]
+        self.assertEqual(checks.verify_remux(source, output, 137), 0)
+        output[30] = replace(output[30], pts_ms=output[30].pts_ms + 1)
+        self.assertEqual(checks.verify_remux(source, output, 137), 1)
+        for index in (40, 50):
+            output[index] = replace(output[index], pts_ms=output[index].pts_ms + 2)
+        self._assert_mismatch("packet 40", checks.verify_remux, source, output, 137)
+
+    @parameterized.expand([
+        ("payload", {"payload": "other"}),
+        ("skip", {"skip": 1024}),
+        ("discard", {"discard": 576}),
+        ("unknown_time", {"pts_ms": None}),
+    ])
+    def test_remux_rejects_altered_packet(self, _name, change):
+        source = _packets()
+        output = [*source[:20], replace(source[20], **change), *source[21:]]
+        self._assert_mismatch("packet 20", checks.verify_remux, source, output, 0)
+
+    def test_remux_rejects_missing_packet(self):
+        source = _packets()
+        self._assert_mismatch("packet 59", checks.verify_remux, source, source[:-1], 0)
+
     def test_padding_is_only_accepted_on_the_outer_packets(self):
         packets = _packets()
         checks.verify_padding(packets, 1024, 576)

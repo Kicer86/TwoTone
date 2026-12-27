@@ -209,6 +209,29 @@ def _describe_frame(frame: tuple[float | None, int] | None) -> str:
     return f"{frame[1]} samples at {'an unknown time' if frame[0] is None else f'{frame[0]:.3f} ms'}"
 
 
+def verify_remux(source: Sequence[Packet], output: Sequence[Packet], shift_ms: int) -> int:
+    """Compare every packet as E2 does. Return the largest timestamp deviation."""
+    largest = 0
+    for index, (before, after) in enumerate(zip_longest(source, output)):
+        where = f"packet {index}"
+        if before is None or after is None:
+            raise Mismatch("packet count after the remux", len(source), len(output), where)
+        for what, wanted, actual in (
+            ("packet payload", before.payload, after.payload),
+            ("packet padding (skip, discard)", (before.skip, before.discard), (after.skip, after.discard)),
+        ):
+            if wanted != actual:
+                raise Mismatch(f"{what} after the remux", wanted, actual, where)
+        if before.pts_ms is None or after.pts_ms is None:
+            raise Mismatch("packet timestamps", "known timestamps", (before.pts_ms, after.pts_ms), where)
+        expected = round(before.pts_ms) + shift_ms
+        deviation = round(after.pts_ms) - expected
+        if abs(deviation) > ROUNDING_MS:
+            raise Mismatch("packet time after the remux", f"{expected} ms", f"{round(after.pts_ms)} ms", where)
+        largest = max(largest, abs(deviation))
+    return largest
+
+
 def check_reader(tools: Toolbox, extension: str, discard: int = FINAL_DISCARD) -> str:
     name = f"aac_impulses.{extension}"
     data = (STORED_MEDIA / name).read_bytes()
@@ -264,6 +287,35 @@ def check_round_trip(tools: Toolbox, extension: str, offset_ms: int) -> str:
     return f"impulses at {offset_ms:+d} ms from the video, skip {skip}, discard {discard}"
 
 
+def _write_remux_source(tools: Toolbox, rate: int) -> None:
+    # Without a picture track mkvmerge selects a finer clock than the millisecond of melt's output.
+    tools.ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=3", "-f", "lavfi", "-i", f"sine=r={rate}:d=3",
+        "-map", "0", "-map", "1", "-c:v", "ffv1", "-c:a", "aac", "source.mkv",
+    )
+
+
+def check_remux(tools: Toolbox, rate: int, lacing: bool) -> str:
+    shift = 137
+    _write_remux_source(tools, rate)
+    tools.run("mkvmerge", "-q", "-o", "remux.mkv", *([] if lacing else ["--disable-lacing"]),
+              "--sync", f"1:{shift}", "source.mkv")
+    source, output = read_packets(tools, "source.mkv"), read_packets(tools, "remux.mkv")
+    blocks = len({packet.position for packet in output})
+    if lacing == (blocks == len(output)):
+        raise Mismatch("Matroska blocks", "laced" if lacing else len(output), blocks)
+    deviation = verify_remux(source, output, shift)
+    return f"{len(output)} packets in {blocks} blocks, at most {deviation} ms off"
+
+
+def check_shifted_remux_control(tools: Toolbox) -> str:
+    _write_remux_source(tools, RATE)
+    tools.run("mkvmerge", "-q", "-o", "shifted.mkv", "--disable-lacing", "--sync", "1:139", "source.mkv")
+    source, output = read_packets(tools, "source.mkv"), read_packets(tools, "shifted.mkv")
+    require_rejection("remux shifted by an extra 2 ms", "packet 0", lambda: verify_remux(source, output, 137))
+    return "2 ms shift rejected"
+
+
 # --- Command -----------------------------------------------------------------
 
 Case = Callable[[Toolbox], str]
@@ -277,6 +329,11 @@ CASES: dict[str, Case] = {
         f"aac-{extension}{offset:+d}ms": partial(check_round_trip, extension=extension, offset_ms=offset)
         for extension in ("mp4", "mkv") for offset in (0, 240, -240)
     },
+    **{
+        f"remux-{rate}-{'laced' if lacing else 'unlaced'}": partial(check_remux, rate=rate, lacing=lacing)
+        for rate in (44100, 48000, 96000) for lacing in (True, False)
+    },
+    "remux-control": check_shifted_remux_control,
 }
 
 
