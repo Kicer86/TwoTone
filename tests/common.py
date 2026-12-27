@@ -87,7 +87,8 @@ class TwoToneTestCase(unittest.TestCase):
 
 class FileCache:
     def __init__(self, app_name: str):
-        self.base_dir = Path(user_cache_dir(app_name))
+        root = os.environ.get("TWOTONE_TEST_CACHE_DIR")
+        self.base_dir = Path(root) / app_name if root else Path(user_cache_dir(app_name))
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
     def get_or_generate(self, name: str, version: str, extension: str, generator_fn) -> Path:
@@ -467,6 +468,13 @@ def write_srt_subtitle(
 def run_ffmpeg(args: list[str], expected_path: str | None = None):
     """Run ffmpeg with *args* and raise on failure or missing output."""
     status = process_utils.start_process("ffmpeg", args)
+    if os.environ.get("TWOTONE_TEST_CACHE_DIR"):
+        settings = " ".join(
+            f"{option} {value}" for option, value in zip(args, args[1:])
+            if option.startswith(("-c:", "-threads")) or option in ("-c", "-crf", "-preset", "-pix_fmt")
+        )
+        threads = re.findall(r"\b\w*threads=\d+", status.stderr)
+        print(f"Fixture {os.path.basename(args[-1])}: {settings} {' '.join(threads)}", flush=True)
     if status.returncode != 0:
         raise RuntimeError(f"ffmpeg failed: {status.stderr}")
     if expected_path and not os.path.exists(expected_path):
