@@ -1,0 +1,341 @@
+"""Check the FFmpeg and MKVToolNix behavior melt depends on.
+
+Run it before the long media tests, or after changing either toolchain:
+
+    python scripts/check_media_tools.py
+    python scripts/check_media_tools.py --ffmpeg /opt/ffmpeg/ffmpeg --ffprobe /opt/ffmpeg/ffprobe
+
+The cases use the real binaries on tiny disposable inputs and only the
+standard library, never TwoTone itself. A failure therefore describes the
+toolchain, not the matcher or its cache. Expected values come from the known
+positions of impulses and the 1024-sample AAC access unit. Controls feed known
+incompatible results to the same verification and fail if it accepts them.
+
+``reader`` cases decode the stored files in tests/media/toolchain, so only the
+installed decoder can change their result. They were written by FFmpeg 9.1:
+
+    ffmpeg -f lavfi -i "aevalsrc=eq(n\\,960)+eq(n\\,23040):s=48000:d=0.5" -c:a aac -b:a 32k
+        -fflags +bitexact -flags +bitexact -map_metadata -1 aac_impulses.{mka,mp4}
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from array import array
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from functools import partial
+from itertools import zip_longest
+from pathlib import Path
+from typing import Any
+
+TOOLS = ("ffmpeg", "ffprobe", "mkvmerge")
+STORED_MEDIA = Path(__file__).resolve().parents[1] / "tests" / "media" / "toolchain"
+
+ACCESS_UNIT = 1024
+# 24,000 samples after 1,024 priming samples fill 25 access units with 576 to discard.
+RATE = 48000
+SAMPLES = 24000
+FINAL_DISCARD = 576
+IMPULSES = (960, 23040)
+
+# Matroska stores milliseconds. The timestamps of two events are each rounded by up to 0.5 ms.
+ROUNDING_MS = 1.0
+
+
+class CheckError(Exception):
+    """The toolchain did not produce the expected result."""
+
+
+class Mismatch(CheckError):
+    def __init__(self, what: str, expected: object, observed: object, where: str | None = None) -> None:
+        super().__init__(what)
+        self.what = what
+        self.expected = expected
+        self.observed = observed
+        self.where = where
+
+    def __str__(self) -> str:
+        lines = [self.what]
+        if self.where:
+            lines.append(f"first divergence: {self.where}")
+        return "\n".join([*lines, f"expected: {self.expected}", f"observed: {self.observed}"])
+
+
+class Toolbox:
+    """Run the selected binaries in one case's directory and remember the commands."""
+
+    def __init__(self, paths: dict[str, str], directory: Path, decoder_options: Sequence[str] = ()) -> None:
+        self.paths = paths
+        self.directory = directory
+        self.decoder_options = tuple(decoder_options)
+        self.commands: list[list[str]] = []
+
+    def run(self, tool: str, *args: str) -> subprocess.CompletedProcess[bytes]:
+        command = [self.paths[tool], *args]
+        self.commands.append(command)
+        result = subprocess.run(
+            command, cwd=self.directory, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
+        )
+        if result.returncode:
+            output = (result.stderr + result.stdout).decode(errors="replace").strip()
+            raise CheckError(f"{tool} exited with code {result.returncode}\n{output[-2000:]}")
+        return result
+
+    def ffmpeg(self, *args: str) -> bytes:
+        return self.run("ffmpeg", "-v", "error", "-nostdin", "-y", *args).stdout
+
+    def probe(self, path: str, section: str, entries: str, *args: str) -> list[dict[str, Any]]:
+        result = self.run(
+            "ffprobe", "-v", "error", *args, f"-show_{section}", "-show_entries", entries, "-of", "json", path,
+        )
+        return json.loads(result.stdout)[section]
+
+
+def _ms(seconds: str | None) -> float | None:
+    return None if seconds is None else float(seconds) * 1000
+
+
+def _off(observed: float | None, expected: float, limit: float) -> bool:
+    # Allow for binary fractions such as 0.021 s at exactly the limit.
+    return observed is None or abs(observed - expected) > limit + 1e-6
+
+
+def require_rejection(description: str, where: str, verify: Callable[[], object]) -> None:
+    """Fail unless *verify* reports its first divergence at *where*."""
+    try:
+        verify()
+    except Mismatch as error:
+        if error.where != where:
+            raise Mismatch(f"control: {description}", f"first divergence at {where}", str(error)) from error
+        return
+    raise Mismatch(f"control: {description}", f"rejected at {where}", "accepted")
+
+
+# --- Audio -------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Packet:
+    pts_ms: float | None
+    payload: str
+    skip: int
+    discard: int
+    position: str | None
+
+
+def read_packets(tools: Toolbox, path: str) -> list[Packet]:
+    rows = tools.probe(
+        path, "packets", "packet=pts_time,pos,data_hash:packet_side_data=skip_samples,discard_padding",
+        "-select_streams", "a:0", "-show_data_hash", "sha256",
+    )
+    return [
+        Packet(
+            _ms(row.get("pts_time")), row["data_hash"],
+            sum(int(side.get("skip_samples") or 0) for side in row.get("side_data_list", [])),
+            sum(int(side.get("discard_padding") or 0) for side in row.get("side_data_list", [])),
+            row.get("pos"),
+        )
+        for row in rows
+    ]
+
+
+def verify_padding(packets: Sequence[Packet], skip: int, discard: int) -> None:
+    """Padding may only be declared on the outer packets."""
+    for index, packet in enumerate(packets):
+        expected = (skip if index == 0 else 0, discard if index == len(packets) - 1 else 0)
+        if (packet.skip, packet.discard) != expected:
+            raise Mismatch(
+                "declared AAC padding (skip, discard)", expected, (packet.skip, packet.discard), f"packet {index}",
+            )
+
+
+def verify_decoded_impulses(
+    tools: Toolbox, path: str, start_ms: float, skip: int, discard: int, limit_ms: float = ROUNDING_MS,
+) -> None:
+    """Check every decoded frame, the sample count and both impulses.
+
+    *start_ms* is the intended time of the first sample after the priming.
+    *skip* and *discard* are the padding the file declares. Undeclared padding
+    must stay in the decoded audio, where it precedes *start_ms*.
+    """
+    options = tools.decoder_options
+    frames = [
+        (_ms(row.get("pts_time")), int(row["nb_samples"]))
+        for row in tools.probe(path, "frames", "frame=pts_time,nb_samples", *options, "-select_streams", "a:0")
+    ]
+    pcm = array("h", tools.ffmpeg(*options, "-i", path, "-map", "0:a:0", "-f", "s16le", "-"))
+    probed = sum(samples for _, samples in frames)
+    if probed != len(pcm):
+        raise Mismatch("decoded samples in ffmpeg and ffprobe", probed, len(pcm))
+
+    count = SAMPLES + ACCESS_UNIT + FINAL_DISCARD - skip - discard
+    first_ms = start_ms + (skip - ACCESS_UNIT) * 1000 / RATE
+    expected_frames = [
+        (first_ms + sample * 1000 / RATE, min(ACCESS_UNIT, count - sample))
+        for sample in range(0, count, ACCESS_UNIT)
+    ]
+    for index, (wanted, actual) in enumerate(zip_longest(expected_frames, frames)):
+        if wanted is None or actual is None or wanted[1] != actual[1] or _off(actual[0], wanted[0], limit_ms):
+            raise Mismatch(
+                f"decoded audio frames of {path}, {count} samples expected and {len(pcm)} decoded",
+                _describe_frame(wanted), _describe_frame(actual), f"decoded frame {index}",
+            )
+
+    middle = len(pcm) // 2
+    for impulse, window in zip(IMPULSES, (range(middle), range(middle, len(pcm)))):
+        peak = max(window, key=lambda sample: abs(pcm[sample]))
+        if peak != impulse + ACCESS_UNIT - skip:
+            raise Mismatch(
+                f"position of the impulse from input sample {impulse} in {path}",
+                f"decoded sample {impulse + ACCESS_UNIT - skip}", f"decoded sample {peak}",
+                f"decoded frame {peak // ACCESS_UNIT}",
+            )
+
+
+def _describe_frame(frame: tuple[float | None, int] | None) -> str:
+    if frame is None:
+        return "no frame"
+    return f"{frame[1]} samples at {'an unknown time' if frame[0] is None else f'{frame[0]:.3f} ms'}"
+
+
+def check_reader(tools: Toolbox, extension: str, discard: int = FINAL_DISCARD) -> str:
+    name = f"aac_impulses.{extension}"
+    data = (STORED_MEDIA / name).read_bytes()
+    if not discard:
+        # FFmpeg before 9.1 omits DiscardPadding. Turn the element, 576 samples
+        # in nanoseconds, into a Void element of the same size.
+        element = bytes.fromhex("75a28400b71b00")
+        if data.count(element) != 1:
+            raise CheckError(f"Expected one DiscardPadding element in {name}")
+        data = data.replace(element, b"\xec\x85" + bytes(5))
+    (tools.directory / name).write_bytes(data)
+    verify_padding(read_packets(tools, name), ACCESS_UNIT, discard)
+    verify_decoded_impulses(tools, name, 0, ACCESS_UNIT, discard)
+    return f"{SAMPLES + FINAL_DISCARD - discard} samples, skip {ACCESS_UNIT}, discard {discard}"
+
+
+def check_exposed_priming_control(tools: Toolbox) -> str:
+    """Older Matroska readers return the priming as audio. ``skip_manual`` does the same."""
+    exposing = Toolbox(tools.paths, tools.directory, ["-flags2", "+skip_manual"])
+    exposing.commands = tools.commands
+    require_rejection("decoder that ignores the declared padding", "decoded frame 0",
+                      partial(check_reader, exposing, "mka"))
+    return "exposed priming rejected"
+
+
+# --- Command -----------------------------------------------------------------
+
+Case = Callable[[Toolbox], str]
+
+CASES: dict[str, Case] = {
+    "reader-mka": partial(check_reader, extension="mka"),
+    "reader-mp4": partial(check_reader, extension="mp4"),
+    "reader-mka-without-discard": partial(check_reader, extension="mka", discard=0),
+    "reader-control": check_exposed_priming_control,
+}
+
+
+def format_command(command: Sequence[str]) -> str:
+    return subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+
+
+def resolve_tools(requested: dict[str, str]) -> dict[str, str]:
+    paths = {}
+    for tool in TOOLS:
+        path = shutil.which(requested.get(tool) or tool)
+        if path is None:
+            raise CheckError(f"{requested.get(tool) or tool} not found")
+        # Cases run in their own directories. Keep symbolic links, some builds select a tool by name.
+        paths[tool] = os.path.abspath(path)
+    return paths
+
+
+def tool_version(tool: str, path: str) -> str:
+    result = subprocess.run(
+        [path, "--version" if tool == "mkvmerge" else "-version"],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False,
+    )
+    lines = result.stdout.decode(errors="replace").splitlines()
+    if result.returncode or not lines:
+        raise CheckError(f"Could not read the version of {path}")
+    return lines[0]
+
+
+def run_cases(paths: dict[str, str], names: Sequence[str], root: Path) -> list[str]:
+    """Run every named case and return the names of the failures."""
+    failures = []
+    for name in names:
+        tools = Toolbox(paths, root / name)
+        tools.directory.mkdir()
+        started = time.perf_counter()
+        try:
+            summary, details = CASES[name](tools), []
+        except Exception as error:  # noqa: BLE001 - unreadable tool output is a finding, check the other cases
+            failures.append(name)
+            summary = ""
+            details = (str(error) if isinstance(error, CheckError) else f"{type(error).__name__}: {error}").splitlines()
+            details += ["reproduce:", f"  cd {format_command([str(tools.directory)])}"]
+            details += [f"  {command}" for command in dict.fromkeys(map(format_command, tools.commands))]
+        elapsed = time.perf_counter() - started
+        print(f"{'FAIL' if details else 'ok':4} {elapsed:5.2f}s  {name}  {summary}".rstrip(), flush=True)
+        for line in details:
+            print(f"      {line}", flush=True)
+    return failures
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Check the FFmpeg and MKVToolNix behavior melt depends on.",
+        epilog="Exit codes: 0 all checks passed, 1 a check failed, 2 the checks could not run.",
+    )
+    for tool in TOOLS:
+        parser.add_argument(f"--{tool}", metavar="PATH", help=f"{tool} binary to check (default: from PATH)")
+    parser.add_argument("--only", metavar="TEXT", action="append", help="run only cases whose name contains TEXT")
+    parser.add_argument("--work-dir", type=Path, help="where to create the temporary directory")
+    parser.add_argument("--keep", action="store_true", help="keep the generated files even if all checks pass")
+    args = parser.parse_args(argv)
+
+    names = [name for name in CASES if not args.only or any(text in name for text in args.only)]
+    if not names:
+        parser.error(f"no case matches {args.only}. Available: {', '.join(CASES)}")
+    started = time.perf_counter()
+    try:
+        paths = resolve_tools({tool: getattr(args, tool) for tool in TOOLS})
+        for tool, path in paths.items():
+            print(f"{tool:8}  {path}  {tool_version(tool, path)}", flush=True)
+        root = Path(tempfile.mkdtemp(prefix="check_media_tools_", dir=args.work_dir)).resolve()
+    except (CheckError, OSError, subprocess.SubprocessError) as error:
+        print(f"Cannot run the checks: {error}", file=sys.stderr)
+        return 2
+
+    keep = True
+    try:
+        failures = run_cases(paths, names, root)
+        keep = args.keep or bool(failures)
+    finally:
+        if keep:
+            print(f"Files kept in {root}")
+        else:
+            shutil.rmtree(root)
+    print(f"{len(names) - len(failures)} of {len(names)} checks passed in {time.perf_counter() - started:.1f}s")
+    if failures:
+        rerun = [sys.executable, os.path.abspath(__file__)]
+        for tool, path in paths.items():
+            rerun += [f"--{tool}", path]
+        for name in failures:
+            rerun += ["--only", name]
+        print(f"Repeat the failed checks: {format_command(rerun)}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
