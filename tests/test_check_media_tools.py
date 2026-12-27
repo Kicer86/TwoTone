@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
@@ -79,6 +80,15 @@ class TestVerification(unittest.TestCase):
         self._assert_mismatch("packet 59", checks.verify_padding, packets, 1024, 0)
         packets[7] = replace(packets[7], discard=10)
         self._assert_mismatch("packet 7", checks.verify_padding, packets, 1024, 576)
+
+    def test_pictures_report_the_first_wrong_time_or_content(self):
+        pictures = [checks.Picture(index, Fraction(index * 40), f"hash{index}") for index in range(5)]
+        checks.verify_pictures(pictures, list(pictures))
+        late = [replace(picture, number=picture.number + 1) for picture in pictures]
+        self._assert_mismatch("picture 0", checks.verify_pictures, pictures, late)
+        moved = [*pictures[:3], replace(pictures[3], pts_ms=Fraction(121)), pictures[4]]
+        self._assert_mismatch("picture 3", checks.verify_pictures, pictures, moved)
+        self._assert_mismatch("picture 4", checks.verify_pictures, pictures, pictures[:4])
 
     def test_control_requires_a_rejection_at_the_expected_place(self):
         def reject():

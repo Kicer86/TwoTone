@@ -8,8 +8,9 @@ Run it before the long media tests, or after changing either toolchain:
 The cases use the real binaries on tiny disposable inputs and only the
 standard library, never TwoTone itself. A failure therefore describes the
 toolchain, not the matcher or its cache. Expected values come from the known
-positions of impulses and the 1024-sample AAC access unit. Controls feed known
-incompatible results to the same verification and fail if it accepts them.
+positions of impulses, the 1024-sample AAC access unit and pictures that carry
+their own number. Controls feed known incompatible results to the same
+verification and fail if it accepts them.
 
 ``reader`` cases decode the stored files in tests/media/toolchain, so only the
 installed decoder can change their result. All other cases also exercise the
@@ -22,6 +23,7 @@ installed encoders and muxers. The stored files were written by FFmpeg 9.1:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -33,6 +35,7 @@ import time
 from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import partial
 from itertools import zip_longest
 from pathlib import Path
@@ -54,6 +57,14 @@ ROUNDING_MS = 1.0
 # mkvmerge laces audio by default, which can move a packet by another millisecond.
 # A missing access unit is at least 10.7 ms at 96 kHz, well beyond both effects.
 LACED_ROUNDING_MS = 2.0
+
+FRAME_MS = 40
+PICTURE_WIDTH, PICTURE_HEIGHT = 128, 64
+STRIPES = 8
+# Black and white stripes spell the picture number in binary and survive lossy encoding.
+NUMBERED_PICTURES = (
+    rf"geq=lum='if(mod(floor(N/pow(2\,floor(X/{PICTURE_WIDTH // STRIPES})))\,2)\,235\,16)':cb=128:cr=128"
+)
 
 
 class CheckError(Exception):
@@ -351,6 +362,84 @@ def check_packet_gap(tools: Toolbox, rate: int) -> str:
     return f"rounding up to {max(deviations):.2f} ms, {ACCESS_UNIT * 1000 / rate:.2f} ms gap rejected"
 
 
+# --- Pictures ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Picture:
+    number: int | None
+    pts_ms: Fraction
+    digest: str
+
+    def __str__(self) -> str:
+        number = "" if self.number is None else f"picture {self.number} "
+        return f"{number}at {float(self.pts_ms):.3f} ms, {self.digest[:12]}"
+
+
+def verify_pictures(expected: Sequence[Picture], observed: Sequence[Picture]) -> None:
+    for index, (wanted, actual) in enumerate(zip_longest(expected, observed)):
+        if wanted != actual:
+            raise Mismatch(f"pictures, {len(expected)} expected and {len(observed)} decoded",
+                           wanted or "no picture", actual or "no picture", f"picture {index}")
+
+
+def _extract(tools: Toolbox, path: str, filters: str, *seek: str) -> list[Picture]:
+    """Decode with the options melt uses and read each picture's own number."""
+    stats = tools.directory / "pictures.txt"
+    stats.unlink(missing_ok=True)
+    raw = tools.ffmpeg(
+        "-xerror", *seek, "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough",
+        "-enc_time_base:v:0", "filter", "-vf", filters,
+        "-stats_enc_pre:v:0", stats.name, "-stats_enc_pre_fmt:v:0", "{pts} {tb}",
+        "-pix_fmt", "gray", "-f", "rawvideo", "-",
+    )
+    times = [int(pts) * Fraction(base) * 1000 for pts, base in map(str.split, stats.read_text().splitlines())]
+    size = PICTURE_WIDTH * PICTURE_HEIGHT
+    if len(raw) != size * len(times):
+        raise Mismatch(f"picture bytes from {path}", size * len(times), len(raw))
+    pictures = []
+    stripe = PICTURE_WIDTH // STRIPES
+    for index, pts_ms in enumerate(times):
+        image = raw[index * size:(index + 1) * size]
+        row = image[size // 2:size // 2 + PICTURE_WIDTH]
+        number = sum((row[bit * stripe + stripe // 2] > 127) << bit for bit in range(STRIPES))
+        pictures.append(Picture(number, pts_ms, hashlib.sha256(image).hexdigest()))
+    return pictures
+
+
+def check_extraction(tools: Toolbox, extension: str) -> str:
+    """Seek to pictures around a keyframe and compare them with a full decode."""
+    path = f"numbered.{extension}"
+    count, group = 100, 24
+    tools.ffmpeg(
+        "-f", "lavfi", "-i", f"color=s={PICTURE_WIDTH}x{PICTURE_HEIGHT}:r=25:d={count // 25}",
+        # The nonzero origin separates file time from presentation time.
+        "-vf", f"{NUMBERED_PICTURES},setpts=PTS+1/TB", "-fps_mode", "passthrough",
+        "-c:v", "libx264", "-threads", "1", "-g", str(group), "-bf", "2", "-sc_threshold", "0",
+        "-pix_fmt", "yuv420p", path,
+    )
+    sequential = _extract(tools, path, "null")
+    verify_pictures([Picture(number, Fraction(number * FRAME_MS), picture.digest)
+                     for number, picture in zip(range(count), sequential)], sequential)
+    if len(sequential) != count:
+        raise Mismatch("sequentially decoded pictures", count, len(sequential))
+
+    keyframe = 3 * group
+    wanted = range(keyframe - 3, keyframe + 2)
+    start, stop = wanted[0] * FRAME_MS / 1000, wanted[-1] * FRAME_MS / 1000
+    selection = rf"between(t\,{start - 0.001:.3f}\,{stop + 0.001:.3f})"
+    seek = ("-ss", f"{start:.3f}", "-noaccurate_seek", "-copyts", "-start_at_zero")
+    witness, *bounded = _extract(tools, path, rf"select='eq(n\,0)+{selection}'", *seek)
+    if witness not in sequential[1:wanted[0]]:
+        raise Mismatch("first picture after the seek", f"one of pictures 1 to {wanted[0] - 1} at its own time", witness)
+    verify_pictures(sequential[wanted[0]:wanted[-1] + 1], bounded)
+
+    late = _extract(tools, path, f"setpts=PTS-{FRAME_MS}/1000/TB,select='{selection}'", *seek)
+    require_rejection("correct times on the following pictures", "picture 0",
+                      lambda: verify_pictures(sequential[wanted[0]:wanted[-1] + 1], late))
+    return f"pictures {wanted[0]} to {wanted[-1]} match, seek starts at {witness.number}, one-frame error rejected"
+
+
 # --- Command -----------------------------------------------------------------
 
 Case = Callable[[Toolbox], str]
@@ -370,6 +459,7 @@ CASES: dict[str, Case] = {
     },
     "remux-control": check_shifted_remux_control,
     **{f"packet-gap-{rate}": partial(check_packet_gap, rate=rate) for rate in (44100, 48000, 96000)},
+    **{f"extraction-{extension}": partial(check_extraction, extension=extension) for extension in ("mp4", "mkv")},
 }
 
 
