@@ -164,8 +164,15 @@ def read_packets(tools: Toolbox, path: str) -> list[Packet]:
     ]
 
 
+def _first_packet(packets: Sequence[Packet]) -> Packet:
+    if not packets:
+        raise Mismatch("AAC packet count", "at least one packet", 0, "packet 0")
+    return packets[0]
+
+
 def verify_padding(packets: Sequence[Packet], skip: int, discard: int) -> None:
     """Padding may only be declared on the outer packets."""
+    _first_packet(packets)
     for index, packet in enumerate(packets):
         expected = (skip if index == 0 else 0, discard if index == len(packets) - 1 else 0)
         if (packet.skip, packet.discard) != expected:
@@ -225,6 +232,7 @@ def _describe_frame(frame: tuple[float | None, int] | None) -> str:
 
 def verify_remux(source: Sequence[Packet], output: Sequence[Packet], shift_ms: int) -> int:
     """Compare every packet as E2 does. Return the largest timestamp deviation."""
+    _first_packet(source)
     largest = 0
     for index, (before, after) in enumerate(zip_longest(source, output)):
         where = f"packet {index}"
@@ -249,7 +257,7 @@ def verify_remux(source: Sequence[Packet], output: Sequence[Packet], shift_ms: i
 def verify_packet_clock(packets: Sequence[Packet], rate: int) -> float:
     """Require timestamps to follow the sample count. Return the largest deviation in ms."""
     largest = 0.0
-    first = packets[0].pts_ms
+    first = _first_packet(packets).pts_ms
     for index, packet in enumerate(packets):
         expected = (first or 0) + index * ACCESS_UNIT * 1000 / rate
         if first is None or _off(packet.pts_ms, expected, LACED_ROUNDING_MS):
@@ -303,7 +311,7 @@ def check_round_trip(tools: Toolbox, extension: str, offset_ms: int) -> str:
     if first_picture is None or len(pictures) != 20:
         raise Mismatch(f"pictures in {path}", "20 pictures with a known start", (len(pictures), first_picture))
     packets = read_packets(tools, path)
-    if extension == "mp4" and offset_ms > 0 and packets[0].skip == 0:
+    if extension == "mp4" and offset_ms > 0 and _first_packet(packets).skip == 0:
         # The MP4 muxer declares no edit for the priming of a delayed track.
         # All 25 access units then remain playable, with the impulses in place.
         verify_padding(packets, 0, 0)
@@ -329,10 +337,10 @@ def check_remux(tools: Toolbox, rate: int, lacing: bool) -> str:
     tools.run("mkvmerge", "-q", "-o", "remux.mkv", *([] if lacing else ["--disable-lacing"]),
               "--sync", f"1:{shift}", "source.mkv")
     source, output = read_packets(tools, "source.mkv"), read_packets(tools, "remux.mkv")
+    deviation = verify_remux(source, output, shift)
     blocks = len({packet.position for packet in output})
     if lacing == (blocks == len(output)):
         raise Mismatch("Matroska blocks", "laced" if lacing else len(output), blocks)
-    deviation = verify_remux(source, output, shift)
     return f"{len(output)} packets in {blocks} blocks, at most {deviation} ms off"
 
 

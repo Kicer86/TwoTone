@@ -64,6 +64,11 @@ class TestVerification(unittest.TestCase):
         source = _packets()
         self._assert_mismatch("packet 59", checks.verify_remux, source, source[:-1], 0)
 
+    def test_empty_packet_reports_cannot_confirm_audio_properties(self):
+        self._assert_mismatch("packet 0", checks.verify_padding, [], 1024, 576)
+        self._assert_mismatch("packet 0", checks.verify_remux, [], [], 137)
+        self._assert_mismatch("packet 0", checks.verify_packet_clock, [], 48000)
+
     @parameterized.expand([(44100,), (48000,), (96000,)])
     def test_packet_clock_separates_rounding_from_one_missing_packet(self, rate):
         packets = _packets(rate=rate)
