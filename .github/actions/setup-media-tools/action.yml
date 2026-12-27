@@ -1,0 +1,66 @@
+name: Set up and check media tools
+description: Install the requested FFmpeg pair and run the F1 checks on the runner's PATH
+inputs:
+  release:
+    description: Exact stable release in major.minor.patch form
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install MKVToolNix and ExifTool (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y exiftool mkvtoolnix
+
+    - name: Install MKVToolNix and ExifTool (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew update
+        brew install exiftool mkvtoolnix
+
+    - name: Install MKVToolNix and ExifTool (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: choco install -y exiftool mkvtoolnix.portable
+
+    - name: Install FFmpeg and ffprobe ${{ inputs.release }} with x264 and x265
+      id: media
+      uses: mamba-org/setup-micromamba@add3a49764cedee8ee24e82dfde87f5bc2914462 # v2
+      with:
+        environment-name: media
+        create-args: >-
+          --override-channels -c conda-forge
+          ffmpeg==${{ inputs.release }}=gpl_*
+        init-shell: none
+        generate-run-shell: false
+
+    - name: Select the installed binaries without activating a different Python
+      shell: python
+      env:
+        MEDIA_PREFIX: ${{ steps.media.outputs.environment-path }}
+      run: |
+        import os
+        from pathlib import Path
+
+        prefix = Path(os.environ["MEDIA_PREFIX"])
+        directory = prefix / ("Library/bin" if os.name == "nt" else "bin")
+        if not prefix.is_absolute() or not directory.is_dir():
+            raise SystemExit(f"FFmpeg installation directory missing: {directory}")
+        with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as path:
+            print(directory, file=path)
+        with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+            print(f"FFMPEG_BIN={directory}", file=env)
+
+    - name: Verify the FFmpeg pair and required codecs and muxers
+      shell: bash
+      env:
+        RELEASE: ${{ inputs.release }}
+      run: python scripts/ci_ffmpeg.py verify "$RELEASE" "$FFMPEG_BIN"
+
+    - name: Check media behavior before running the shard
+      shell: bash
+      run: python scripts/check_media_tools.py
