@@ -27,7 +27,9 @@ from .melt_common import (
     planned_video_duration_ms,
 )
 from .melt_plan import MeltTitlePlan
-from .regional_output import only_uid_reassignments, uid_reassignments, uid_warning_language, verify_regional_output
+from .regional_output import (
+    only_uid_reassignments, uid_reassignments, uid_warning_language, verify_regional_output, verify_track_uids,
+)
 from .source_aligner import AlignmentGroup, SourceAligner
 from .track_timeline import PreparationPlan, TrackTimeline, mkvmerge_preserves_start
 
@@ -233,7 +235,7 @@ class MeltPerformer:
                         # Even FFmpeg 9.1 can accumulate over one tick of
                         # timestamp rounding within a Matroska lace.
                         generation_args.append("--disable-lacing")
-                    collisions = uid_reassignments(group, streams_list_sorted) if regional else {}
+                    collisions = uid_reassignments(group, streams_list_sorted)
                     if collisions:
                         generation_args.extend(uid_warning_language())
                     status = process_utils.start_process(
@@ -269,6 +271,9 @@ class MeltPerformer:
                             self.timeline, expected_duration_ms,
                             chapters_file, chapter_shift,
                         )
+                    elif collisions:
+                        mux = video_utils.get_video_full_info_mkvmerge(staged_output.path, logger=self.logger)
+                        verify_track_uids(group, streams_list_sorted, mux["tracks"])
                     staged_output.commit()
 
                 self.logger.info("%s saved.", output)

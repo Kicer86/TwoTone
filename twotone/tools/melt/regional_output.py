@@ -1,4 +1,4 @@
-"""Verify the staged Matroska output of an internal edit before publication."""
+"""Check Matroska track UIDs and verify regional edits before publication."""
 
 import json
 import os
@@ -6,7 +6,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from itertools import zip_longest
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from xml.etree import ElementTree
 
 import pysubs2
@@ -143,6 +143,19 @@ def only_uid_reassignments(status: process_utils.ProcessResult, expected: dict[i
     return bool(warnings) and warnings == expected
 
 
+def verify_track_uids(
+    group: MeltGroupPlan, entries: Sequence["_StreamEntry"], tracks: Sequence[dict[str, Any]],
+) -> None:
+    # One member of each collision keeps its UID. The other members must
+    # receive fresh IDs, independently of the order mkvmerge reads inputs.
+    originals = _selected_uids(group, entries)
+    actual = [track["properties"].get("uid") for track in tracks]
+    retained = {uid for uid, result in zip(originals, actual) if uid == result}
+    if (len(actual) != len(entries) or not all(actual) or len(set(actual)) != len(actual)
+            or any(uid and uid not in retained for uid in originals)):
+        raise RuntimeError("Unexpected selected track UID after mux.")
+
+
 def verify_regional_output(
     path: str, group: MeltGroupPlan, entries: Sequence["_StreamEntry"],
     preferred: "_StreamEntry | None", timeline: TrackTimeline, duration_ms: int | None,
@@ -153,13 +166,7 @@ def verify_regional_output(
                if s["codec_type"] in ("audio", "video", "subtitle") and not s["disposition"].get("attached_pic")]
     if len(entries) != len(mux["tracks"]) or len(entries) != len(streams):
         raise RuntimeError("Unexpected stream count after regional mux.")
-    originals = _selected_uids(group, entries)
-    # One member of each collision keeps its UID. The other members must
-    # receive fresh IDs, independently of the order mkvmerge reads inputs.
-    actual = [track["properties"].get("uid") for track in mux["tracks"]]
-    retained = {uid for uid, result in zip(originals, actual) if uid == result}
-    if not all(actual) or len(set(actual)) != len(actual) or any(uid and uid not in retained for uid in originals):
-        raise RuntimeError("Unexpected selected track UID after regional mux.")
+    verify_track_uids(group, entries, mux["tracks"])
     for entry, track, stream in zip(entries, mux["tracks"], streams):
         kind = entry.stream_type
         props = track["properties"]

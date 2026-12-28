@@ -848,6 +848,38 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             self.assertAlmostEqual((start - picture) * 48 + peak,
                                    (audio_start - video_start) * 48000 + expected, delta=48)
 
+    def test_copied_matroska_audio_with_duplicate_uids_keeps_both_tracks(self):
+        performer = self._make_performer()
+        paths = [os.path.join(performer.workspace.root, name) for name in ("base.mkv", "alternate.mkv")]
+        details = {}
+        for path, frequency in zip(paths, (440, 880)):
+            run_ffmpeg([
+                "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=3",
+                "-f", "lavfi", "-i", f"sine=f={frequency}:r=48000:d=2",
+                "-fflags", "+bitexact", "-c:v", "ffv1", "-c:a", "flac", path,
+            ], expected_path=path)
+            details[path] = video_utils.normalize_mkvmerge_data(
+                video_utils.get_video_full_info_mkvmerge(path), probe_info=video_utils.get_video_full_info(path),
+            )
+            self.assertEqual(details[path]["tracks"]["audio"][0]["uid"], 2)
+
+        video = (VideoStreamRef(paths[0], 0, 0, None),)
+        audio = (AudioStreamRef(paths[0], 1, 1, "eng"), AudioStreamRef(paths[1], 1, 1, "pol"))
+        preparation = performer.timeline.plan_preparation(video, audio, [], set(), None)
+        self.assertEqual([step.operation for step in preparation.streams], ["direct"] * 3)
+        group = MeltGroupPlan(
+            input_files=MeltInputFiles(paths), files_details=details, video_streams=video,
+            audio_streams=audio, preparation=preparation,
+        )
+        performer.process_duplicates((MeltTitlePlan("test", (group,)),))
+        output = os.path.join(performer.output_dir, "test", "output.mkv")
+        tracks = video_utils.get_video_full_info_mkvmerge(output)["tracks"]
+        uids = [track["properties"]["uid"] for track in tracks]
+        self.assertEqual(uids[0], 1)
+        self.assertIn(2, uids[1:])
+        self.assertEqual(len(set(uids)), 3)
+        self.assertEqual([track["properties"]["language"] for track in tracks[1:]], ["eng", "pol"])
+
     def test_length_matching_audio_uses_direct_passthrough_when_safe(self):
         performer = self._make_performer()
         base_video = "/tmp/base.mkv"
