@@ -320,36 +320,15 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
                 AudioStreamRef("/tmp/source.mkv", 1, 1, "eng")
             ))
 
-    def test_matroska_aac_with_priming_needs_mkvmerge_normalization(self):
-        """Matroska AAC carrying CodecDelay priming must go through the FLAC flow:
-        a raw remux places it build-dependently (~21 ms off on exposing builds)."""
+    def test_matroska_codec_delay_is_preserved_unless_a_cut_is_needed(self):
         timeline = self._make_track_timeline()
-
-        def fake_full_info(padded):
-            return {
-                "streams": [
-                    {"codec_type": "video", "index": 0, "codec_name": "h264"},
-                    {
-                        "codec_type": "audio",
-                        "index": 1,
-                        "codec_name": "aac",
-                        "initial_padding": 1024 if padded else 0,
-                    },
-                ]
-            }
-
-        with patch.object(video_utils, "get_video_full_info", return_value=fake_full_info(True)):
-            padded_stream = AudioStreamRef("/tmp/source.mkv", 1, 1, "eng")
-            self.assertIsNotNone(timeline.audio_mkvmerge_normalization_reason(padded_stream))
-            self.assertEqual(
-                timeline.audio_mkvmerge_normalization_reason(padded_stream),
-                "removing AAC encoder delay (1024 priming samples)",
-            )
-        timeline._media_info_cache.clear()
-        timeline._stream_info_cache.clear()
-        with patch.object(video_utils, "get_video_full_info", return_value=fake_full_info(False)):
-            unpadded_stream = AudioStreamRef("/tmp/source.mkv", 1, 1, "eng")
-            self.assertIsNone(timeline.audio_mkvmerge_normalization_reason(unpadded_stream))
+        ref = AudioStreamRef("/tmp/source.mkv", 1, 1, "eng")
+        stream = {"codec_name": "aac", "initial_padding": 1024, "start_time": "0", "duration": "1"}
+        with patch.object(timeline, "stream_info", return_value=stream):
+            self.assertIsNone(timeline.audio_mkvmerge_normalization_reason(ref))
+            self.assertIsNone(timeline.audio_preparation(ref, "base.mkv", 1000))
+            cut = timeline.audio_preparation(ref, "base.mkv", 900)
+            self.assertEqual((cut.operation, cut.trim_end_ms), ("normalize", 900))
 
     def test_track_sync_offset_compensates_when_normalized_audio_start_is_lost(self):
         timeline = self._make_track_timeline()

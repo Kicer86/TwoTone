@@ -828,9 +828,17 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             "-vf", f"setpts=PTS+{video_start}/TB", "-af", f"asetpts=PTS+{audio_start}/TB",
             "-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "aac", path,
         ], expected_path=path)
-        result, _ = self._mux_timed_tracks(performer, base, path)
-        # Pair raw decoder samples with their raw PTS. On exposing builds
-        # those samples still include the output AAC encoder delay.
+        result, plan = self._mux_timed_tracks(performer, base, path)
+        self.assertEqual(plan.streams[1].operation, "shift" if extension == "mkv" else "normalize")
+        if extension == "mkv":
+            def packets(file):
+                return subprocess.check_output([
+                    "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets",
+                    "-show_data_hash", "sha256", "-show_entries",
+                    "packet=data_hash:packet_side_data=skip_samples,discard_padding", "-of", "json", file,
+                ])
+
+            self.assertEqual(packets(result), packets(path))
         start = performer.timeline.source_stream_start_offset_ms(result, "audio", 1)
         picture = performer.timeline.source_stream_start_offset_ms(result, "video", 0)
         # MP4 edits can retain an unsignalled access unit before the impulse.
@@ -848,6 +856,22 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             self.assertAlmostEqual((start - picture) * 48 + peak,
                                    (audio_start - video_start) * 48000 + expected, delta=48)
 
+    def test_copying_alternate_matroska_aac_still_rejects_a_packet_gap(self):
+        performer = self._make_performer()
+        base = os.path.join(performer.workspace.root, "base.mkv")
+        source = os.path.join(performer.workspace.root, "source.mkv")
+        run_ffmpeg([
+            "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=4", "-c:v", "ffv1", base,
+        ], expected_path=base)
+        run_ffmpeg([
+            "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=4",
+            "-f", "lavfi", "-i", "sine=r=48000:d=2",
+            "-af", r"asetpts=PTS+if(gte(T\,1)\,1/TB\,0)", "-c:v", "ffv1", "-c:a", "aac", source,
+        ], expected_path=source)
+        with patch.object(performer.timeline, "decode_audio_stream_to_flac", side_effect=AssertionError), \
+             self.assertRaisesRegex(RuntimeError, "audio PTS discontinuity"):
+            self._mux_timed_tracks(performer, base, source)
+
     def test_copied_matroska_audio_with_duplicate_uids_keeps_both_tracks(self):
         performer = self._make_performer()
         paths = [os.path.join(performer.workspace.root, name) for name in ("base.mkv", "alternate.mkv")]
@@ -856,7 +880,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             run_ffmpeg([
                 "-f", "lavfi", "-i", "testsrc2=s=64x64:r=25:d=3",
                 "-f", "lavfi", "-i", f"sine=f={frequency}:r=48000:d=2",
-                "-fflags", "+bitexact", "-c:v", "ffv1", "-c:a", "flac", path,
+                "-fflags", "+bitexact", "-c:v", "ffv1", "-c:a", "aac", path,
             ], expected_path=path)
             details[path] = video_utils.normalize_mkvmerge_data(
                 video_utils.get_video_full_info_mkvmerge(path), probe_info=video_utils.get_video_full_info(path),

@@ -214,18 +214,21 @@ class TrackTimeline:
                 steps.append(StreamPreparation(ref, "align", "use verified frame mapping", "video scan and track processing"))
                 continue
             clock = clocks[path]
+            verification = "metadata"
             if isinstance(ref, AudioStreamRef):
                 limit = clock.to_source(clocks[base.path].to_output(max(base_ends))) if base_ends and path not in unknown else None
-                normalization = self.audio_preparation(ref, base.path, limit)
-                if normalization:
-                    steps.append(normalization)
+                preparation = self.audio_preparation(ref, base.path, limit)
+                if preparation:
+                    steps.append(preparation)
                     continue
+                if self.audio_copy_needs_scan(ref, base.path):
+                    verification = "audio packet scan"
             if path in unknown or base.path in unknown:
-                steps.append(StreamPreparation(ref, "direct", "unknown video origin, retain source timestamps", "metadata"))
+                steps.append(StreamPreparation(ref, "direct", "unknown video origin, retain source timestamps", verification))
             elif clock.to_output(0) or not mkvmerge_preserves_start(path):
-                steps.append(StreamPreparation(ref, "shift", "restore relative timestamps", "metadata"))
+                steps.append(StreamPreparation(ref, "shift", "restore relative timestamps", verification))
             else:
-                steps.append(StreamPreparation(ref, "direct", "preserve container timestamps", "metadata"))
+                steps.append(StreamPreparation(ref, "direct", "preserve container timestamps", verification))
 
         # mkvmerge rebases negative Matroska timestamps even when the
         # earliest track is omitted. Its MP4 reader instead subtracts the
@@ -266,6 +269,17 @@ class TrackTimeline:
         if reasons:
             return StreamPreparation(ref, "normalize", " and ".join(reasons), "audio scan and FLAC decode", trim_end)
         return None
+
+    def audio_copy_needs_scan(self, ref: AudioStreamRef, base_path: str) -> bool:
+        """Retain the continuity check for alternate AAC tracks with CodecDelay."""
+        stream = self.audio_stream_info(ref)
+        return bool(ref.path != base_path and stream and stream.get("codec_name") == "aac" and stream.get("initial_padding"))
+
+    def continuous_audio_coverage(self, ref: AudioStreamRef) -> AudioCoverage:
+        coverage = self.audio_coverage(ref.path, ref.ffprobe_stream_index)
+        if coverage.progression_error:
+            raise RuntimeError(f"{self.audio_source_description(ref)}: {coverage.progression_error}")
+        return coverage
 
     def decoded_audio_duration_ms(self, path: str, ffprobe_stream_index: int) -> int:
         coverage = self.audio_coverage(path, ffprobe_stream_index)
@@ -525,22 +539,12 @@ class TrackTimeline:
         os.replace(path, output_path)
 
     def audio_mkvmerge_normalization_reason(self, stream_ref: AudioStreamRef) -> str | None:
-        """Describe why direct mkvmerge passthrough would change AAC timing.
+        """Matroska preserves CodecDelay and DiscardPadding on stream copy.
 
-        Non-Matroska AAC needs a priming-free remux because mkvmerge would
-        otherwise drop the container start offset. Matroska normally preserves
-        start, except when AAC carries CodecDelay priming. The caller may keep
-        an untouched base-container track to preserve its original timing.
+        MP4 edits can be lost when mkvmerge imports AAC, exposing both
+        leading and trailing padding even if the track starts at zero.
         """
         stream = self.audio_stream_info(stream_ref)
-        if stream is None or stream.get("codec_name") != "aac":
-            return None
-        try:
-            init_pad = int(stream.get("initial_padding") or 0)
-        except (TypeError, ValueError):
-            init_pad = 0
-        if init_pad > 0:
-            return f"removing AAC encoder delay ({init_pad} priming samples)"
-        if not mkvmerge_preserves_start(stream_ref.path):
-            return "preserving the AAC start time across container conversion"
+        if stream and stream.get("codec_name") == "aac" and not mkvmerge_preserves_start(stream_ref.path):
+            return "preserving AAC timing across container conversion"
         return None

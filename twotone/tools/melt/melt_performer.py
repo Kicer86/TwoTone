@@ -515,6 +515,8 @@ class MeltPerformer:
                     output_stream = self.audio_patcher.prepare_normalized_unscaled_audio(
                         audio_stream, desired_end_ms=decision.trim_end_ms,
                     )
+                elif self.timeline.audio_copy_needs_scan(audio_stream, base_video.path):
+                    self.timeline.continuous_audio_coverage(audio_stream)
 
             entry = self._stream_entry("audio", output_stream, desired_start_ms)
             entries.append(entry._replace(regional=path in group.placements))
