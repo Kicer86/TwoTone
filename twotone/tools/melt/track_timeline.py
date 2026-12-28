@@ -55,7 +55,7 @@ class FileClock:
 @dataclass(frozen=True)
 class StreamPreparation:
     original: VideoStreamRef | AudioStreamRef | SubtitleStreamRef
-    operation: Literal["direct", "shift", "normalize", "align"]
+    operation: Literal["direct", "shift", "remux", "normalize", "align"]
     reason: str
     verification: str
     trim_end_ms: int | None = None
@@ -77,6 +77,7 @@ class AudioCoverage:
     stop: int
     progression_error: str | None
     continuous_samples: int = 0
+    requires_end_trim: bool = False
 
     @property
     def sample_count(self) -> int:
@@ -266,6 +267,10 @@ class TrackTimeline:
             if end is not None and end > limit:
                 trim_end = limit
                 reasons.append(f"trimming to the output timeline at {generic_utils.ms_to_time(limit)}")
+        if reason and trim_end is None and ref.path.lower().endswith((".mp4", ".mov", ".m4v")):
+            stream = self.audio_stream_info(ref)
+            if stream and stream.get("profile") == "LC":
+                return StreamPreparation(ref, "remux", reason, "verify AAC packets, decode if the edit needs a sample cut")
         if reasons:
             return StreamPreparation(ref, "normalize", " and ".join(reasons), "audio scan and FLAC decode", trim_end)
         return None
@@ -353,7 +358,8 @@ class TrackTimeline:
                     count += _AAC_LC_SAMPLES_PER_PACKET
                 else:
                     count += int(record["nb_samples"])
-            stop = count - trailing
+            packet_stop = count - trailing
+            stop = packet_stop
             # An MP4 edit may shorten the last packet without discard side data.
             if packet_mode and not mkvmerge_preserves_start(path) and stream.get("duration_ts") and tick > 0:
                 stop = min(stop, leading + round(int(stream["duration_ts"]) * tick))
@@ -364,7 +370,10 @@ class TrackTimeline:
             ) from error
         if stop <= leading:
             raise RuntimeError(f"Decoded audio stream #{ffprobe_stream_index} in {path} is empty.")
-        coverage = AudioCoverage(sample_rate, leading, stop, error_reason, continuous_samples if error_reason else stop - leading)
+        coverage = AudioCoverage(
+            sample_rate, leading, stop, error_reason, continuous_samples if error_reason else stop - leading,
+            requires_end_trim=stop < packet_stop,
+        )
         self._coverage[key] = coverage
         return coverage
 

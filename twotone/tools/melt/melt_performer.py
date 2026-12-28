@@ -507,14 +507,17 @@ class MeltPerformer:
                     audio_stream, base_video.path, base_output_end_ms,
                 )
                 desired_start_ms = self.timeline.stream_start_offset_ms(self.timeline.audio_stream_info(audio_stream))
-                if decision and decision.operation == "normalize":
+                if decision and decision.operation in ("remux", "normalize"):
                     self.logger.info(
                         "Preparing audio track #%d from file #%d for muxing: %s.",
                         audio_stream.mkvmerge_track_id, group.file_ids[path], decision.reason,
                     )
-                    output_stream = self.audio_patcher.prepare_normalized_unscaled_audio(
-                        audio_stream, desired_end_ms=decision.trim_end_ms,
-                    )
+                    if decision.operation == "remux":
+                        output_stream = self.audio_patcher.remux_aac(audio_stream)
+                    else:
+                        output_stream = self.audio_patcher.prepare_normalized_unscaled_audio(
+                            audio_stream, desired_end_ms=decision.trim_end_ms,
+                        )
                 elif self.timeline.audio_copy_needs_scan(audio_stream, base_video.path):
                     self.timeline.continuous_audio_coverage(audio_stream)
 

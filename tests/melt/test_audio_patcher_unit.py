@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -422,6 +423,46 @@ class AudioPatcherUnitTest(MeltComponentFactories, unittest.TestCase):
         self.assertIn("-filter:a", trim_call)
         concat_calls = [a for a in ffmpeg_calls if "concat" in str(a)]
         self.assertEqual(len(concat_calls), 1)
+
+    def test_mp4_edit_without_packet_discard_requires_an_exact_cut(self):
+        patcher = self._make_audio_patcher()
+        ref = AudioStreamRef("delayed.mp4", 1, 2, "pol")
+        # Older delayed MP4 tracks can shorten the last packet only via
+        # duration_ts. Copying these packets would add 608 samples.
+        info = {
+            "codec_name": "aac", "profile": "LC", "sample_rate": "48000",
+            "time_base": "1/48000", "duration_ts": 2464,
+        }
+        packets = [{"pts": 22944 + i * 1024} for i in range(3)]
+        probe = process_utils.ProcessResult(0, json.dumps({"packets": packets}), "")
+        with patch.object(patcher.timeline, "stream_info", return_value=info), \
+             patch.object(process_utils, "start_process", return_value=probe) as run, \
+             patch.object(patcher, "prepare_normalized_unscaled_audio") as cut:
+            self.assertEqual(patcher.remux_aac(ref), cut.return_value)
+            self.assertEqual(patcher.timeline.audio_coverage(ref.path, 2).sample_count, 2464)
+        cut.assert_called_once_with(ref)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], "ffprobe")
+
+    def test_aac_remux_rejects_lost_padding_or_broken_timing(self):
+        patcher = self._make_audio_patcher()
+        ref = AudioStreamRef("input.mp4", 1, 2, "pol")
+        coverage = AudioCoverage(48000, 1024, 25024, None, 24000)
+        for invalid, message in (
+            (AudioCoverage(48000, 1024, 25600, None, 24576), "playable samples"),
+            (AudioCoverage(48000, 0, 24000, None, 24000), "playable samples"),
+            (AudioCoverage(48000, 1024, 25024, "audio PTS discontinuity"), "audio PTS discontinuity"),
+        ):
+            with self.subTest(invalid=invalid), \
+                 patch.object(patcher.timeline, "audio_coverage", side_effect=[coverage, invalid]), \
+                 patch.object(patcher.timeline, "audio_stream_info", return_value={"codec_name": "aac"}), \
+                 patch.object(process_utils, "start_process", return_value=_FAKE_PROCESS_OK) as run:
+                with self.assertRaisesRegex(RuntimeError, message):
+                    patcher.remux_aac(ref)
+                run.assert_called_once()
+                args = run.call_args.args[1]
+                self.assertEqual(args[args.index("-map") + 1], "0:2")
+                self.assertEqual(args[args.index("-c:a") + 1], "copy")
 
     def test_prepare_normalized_unscaled_audio_decodes_via_flac_then_encodes_aac_once(self):
         patcher = self._make_audio_patcher()

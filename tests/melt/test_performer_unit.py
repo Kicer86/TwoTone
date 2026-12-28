@@ -814,7 +814,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         ]))["chapters"]
         self.assertEqual(float(chapters[0]["start_time"]), 3.5)
 
-    @parameterized.expand([("mkv", 3, 5), ("mp4", 3, 5), ("mkv", 5, 3), ("mp4", 5, 3)])
+    @parameterized.expand([("mkv", 3, 5), ("mp4", 3, 5), ("mkv", 5, 3), ("mp4", 5, 3), ("mp4", 0, 0)])
     def test_mux_relocates_audio_with_its_source_video(self, extension, video_start, audio_start):
         performer = self._make_performer()
         base = os.path.join(performer.workspace.root, "base.mkv")
@@ -829,8 +829,8 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             "-fps_mode", "passthrough", "-c:v", "libx264", "-c:a", "aac", path,
         ], expected_path=path)
         result, plan = self._mux_timed_tracks(performer, base, path)
-        self.assertEqual(plan.streams[1].operation, "shift" if extension == "mkv" else "normalize")
-        if extension == "mkv":
+        self.assertEqual(plan.streams[1].operation, "shift" if extension == "mkv" else "remux")
+        if extension == "mkv" or audio_start == 0:
             def packets(file):
                 return subprocess.check_output([
                     "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets",
@@ -849,6 +849,8 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         samples = array("h", subprocess.check_output([
             "ffmpeg", "-v", "error", "-i", result, "-map", "0:a", "-f", "s16le", "-",
         ]))
+        if audio_start == 0:
+            self.assertEqual(len(samples), 63120)
         for expected in (4800, 60000):
             center = expected + ((audio_start - video_start) * 1000 + picture - start) * 48
             peak = max(range(center - 1500, center + 1500), key=lambda i: abs(samples[i]))

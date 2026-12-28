@@ -747,6 +747,31 @@ class AudioPatcher:
     def temporary_audio_path(self, label: str, ffprobe_stream_index: int) -> str:
         return self.workspace.unique_file(f"{label}_{ffprobe_stream_index}", "mka")
 
+    def remux_aac(self, source: AudioStreamRef) -> AudioStreamRef:
+        """Translate MP4 edits to Matroska padding without re-encoding whole packets."""
+        coverage = self.timeline.continuous_audio_coverage(source)
+        description = self.timeline.audio_source_description(source)
+        if coverage.requires_end_trim:
+            self.logger.info("The edit ends inside an AAC packet. Decoding %s for an exact cut.", description)
+            return self.prepare_normalized_unscaled_audio(source)
+
+        path = self.temporary_audio_path("remux", source.ffprobe_stream_index)
+        process_utils.raise_on_error(process_utils.start_process(
+            "ffmpeg", [
+                "-y", "-i", source.path, "-map", f"0:{source.ffprobe_stream_index}",
+                "-map_chapters", "-1", "-c:a", "copy", path,
+            ], show_progress=True, progress_description=f"Remuxing {description}", logger=self.logger,
+        ))
+        result = AudioStreamRef(path, 0, 0, source.language)
+        actual = self.timeline.continuous_audio_coverage(result)
+        original = self._required_audio_stream_info(source)
+        copied = self._required_audio_stream_info(result)
+        if actual != coverage or any(original.get(key) != copied.get(key) for key in (
+            "codec_name", "profile", "channels", "channel_layout",
+        )):
+            raise RuntimeError(f"{description}: AAC remux changed format or playable samples ({coverage} -> {actual}).")
+        return result
+
     def prepare_normalized_unscaled_audio(
         self,
         source_stream: AudioStreamRef,
