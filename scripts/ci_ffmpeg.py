@@ -19,7 +19,7 @@ FEATURES = {
     },
     "decoders": {"h264", "hevc", "ffv1", "mpeg4", "aac", "flac", "opus", "ass", "mov_text", "srt"},
     "muxers": {
-        "matroska", "mp4", "mov", "avi", "adts", "h264", "flac", "wav", "s16le", "s32le", "f32le",
+        "matroska", "mp4", "mov", "avi", "h264", "flac", "wav", "s16le", "s32le", "f32le",
         "framemd5", "image2", "rawvideo", "null", "ass", "srt",
     },
 }
