@@ -118,53 +118,34 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
 
         self.assertEqual(duration_ms, 1315)
 
-    def test_aac_trim_window_is_anchored_to_content_start(self):
+    @parameterized.expand([("at_start", 500, 0), ("inside", 521, 1008)])
+    def test_aac_trim_window_is_anchored_to_content_start(self, _case, start_ms, first):
         timeline = self._make_track_timeline()
-        timeline._input_file_ids = {"/tmp/source.mkv": 1}
-        calls = []
-        source_info = {
-            "streams": [
-                {"codec_type": "video", "index": 0, "start_time": "0.000000"},
-                {
-                    "codec_type": "audio",
-                    "index": 1,
-                    "codec_name": "aac", "channels": 2,
-                    "initial_padding": 1024,
-                    "sample_rate": "48000",
-                    "start_time": "0.500000",
-                },
-            ]
+        ref = AudioStreamRef("/tmp/source.mkv", 3, 1, None)
+        timeline.set_input_file_ids({ref.path: 1})
+        stream = {
+            "codec_name": "aac", "channels": 2, "initial_padding": 1024,
+            "sample_rate": "48000", "start_time": "0.500000",
         }
-
-        def fake_start_process(tool, args, **kwargs):
-            calls.append((tool, list(args), kwargs))
-            return _FAKE_PROCESS_OK
-
-        with patch.object(video_utils, "get_video_full_info", return_value=source_info), \
-             patch.object(timeline, "audio_coverage", return_value=AudioCoverage(48000, 1024, 480000000, None)), \
+        coverage = AudioCoverage(48000, 1024, 480000000, None)
+        with patch.object(timeline, "audio_stream_info", return_value=stream), \
+             patch.object(timeline, "audio_coverage", return_value=coverage), \
              patch.object(timeline, "_publish_flac"), \
-             patch.object(process_utils, "start_process", side_effect=fake_start_process), \
-             patch.object(process_utils, "raise_on_error", lambda result: None):
-            timeline.decode_audio_stream_to_flac(
-                AudioStreamRef("/tmp/source.mkv", 1, 1, None),
-                "/tmp/output.flac",
-                trim_start_ms=500,
-                trim_end_ms=63250,
+             patch.object(process_utils, "start_process", return_value=_FAKE_PROCESS_OK) as run:
+            count = timeline.decode_audio_stream_to_flac(
+                ref, os.path.join(timeline.workspace.root, "output.flac"),
+                trim_start_ms=start_ms, trim_end_ms=63250,
             )
 
-        decode_args = calls[1][1]
-        trim_filter = decode_args[decode_args.index("-filter:a") + 1]
-        self.assertEqual(
-            trim_filter,
-            "atrim=start_sample=1024:end_sample=3013024,asetpts=PTS-STARTPTS",
-        )
-        self.assertEqual(
-            [call[2].get("progress_description") for call in calls],
-            [
-                "Extracting AAC bitstream from file #1, audio track #1",
-                "Decoding file #1, audio track #1: AAC -> FLAC",
-            ],
-        )
+        run.assert_called_once()
+        tool, args = run.call_args.args
+        self.assertEqual(tool, "ffmpeg")
+        self.assertEqual(args[args.index("-i") + 1], ref.path)
+        self.assertEqual(args[args.index("-map") + 1], "0:1")
+        self.assertEqual(args[args.index("-filter:a") + 1],
+                         f"atrim=start_sample={first}:end_sample=3012000,asetpts=PTS-STARTPTS")
+        self.assertEqual(count, 3012000 - first)
+        self.assertEqual(run.call_args.kwargs["progress_description"], "Decoding file #1, audio track #3: AAC -> FLAC")
 
     def test_non_primed_trim_window_is_anchored_to_content_start(self):
         """MP4/MOV decode rebases positive frame PTS before and after ``atrim``."""

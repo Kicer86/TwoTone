@@ -7,7 +7,8 @@ signed starts, even when they happen to differ by one encoder delay.
 For AAC-LC, count packet samples minus declared skip and discard padding.
 The stream and first packet can describe the same skip. Count it once.
 An old writer may omit the final discard. Keep those samples unless an
-explicit cut or MP4 edit establishes an earlier end.
+explicit cut or MP4 edit establishes an earlier end. Decoder output already
+starts at playable sample zero, so cuts never add the packet skip again.
 
 Input metadata comes from the shared analysis probe. Probe generated
 files directly and verify prepared FLAC sample counts before publication.
@@ -431,17 +432,9 @@ class TrackTimeline:
     ) -> int:
         """Decode to FLAC and return the input sample count before resampling.
 
-        When the source carries CodecDelay priming we strip that signalling by
-        remuxing the AAC bitstream to ADTS (which has no priming metadata), decode
-        the now-always-present priming, and trim exactly ``initial_padding`` samples
-        ourselves — identical output on exposing and absorbing builds.
-
-        ``trim_start_ms`` / ``trim_end_ms`` select a window on the source stream's
-        timeline.  Callers that start from video-frame timestamps must first transform
-        those timestamps into this timeline.  When the priming strip drops container
-        timestamps, the window is re-anchored to the priming-independent content start
-        so exposing and absorbing ffmpeg builds select identical samples.  The emitted
-        FLAC is always rebased to its first selected sample.
+        Window endpoints are on the source presentation clock. Convert each
+        to a sample offset from the first playable sample before resampling.
+        The emitted FLAC is rebased to its first selected sample.
 
         ``normalize_to`` optionally forces ``(channels, sample_rate, sample_fmt)``.
         """
@@ -452,19 +445,15 @@ class TrackTimeline:
         source_map = f"0:{stream_ref.ffprobe_stream_index}"
         coverage = self.audio_coverage(stream_ref.path, stream_ref.ffprobe_stream_index)
 
-        # Native decoding consumes MP4 edits. ADTS exposes the complete
-        # packet payload, including both CodecDelay and trailing padding.
-        matroska = mkvmerge_preserves_start(stream_ref.path)
-        strip_delay = matroska and codec == "aac" and coverage.first > 0
         anchor = self.stream_start_offset_ms(stream)
-        first = coverage.first if strip_delay else 0
-        stop = first + coverage.sample_count
+        stop = coverage.sample_count
         if trim_end_ms is not None:
-            stop = min(stop, first + round((trim_end_ms - anchor) * coverage.sample_rate / 1000))
-        if coverage.progression_error and (trim_end_ms is None or stop - first > coverage.continuous_samples):
+            stop = min(stop, round((trim_end_ms - anchor) * coverage.sample_rate / 1000))
+        if coverage.progression_error and (trim_end_ms is None or stop > coverage.continuous_samples):
             raise RuntimeError(f"{progress_source}: {coverage.progression_error}")
+        first = 0
         if trim_start_ms is not None:
-            first += max(0, round((trim_start_ms - anchor) * coverage.sample_rate / 1000))
+            first = max(0, round((trim_start_ms - anchor) * coverage.sample_rate / 1000))
         if stop <= first:
             raise RuntimeError(f"{progress_source}: empty playable sample range")
 
@@ -475,10 +464,7 @@ class TrackTimeline:
         channels, rate, sample_fmt = normalize_to or (source_channels, coverage.sample_rate, sample_fmt)
         samples = Fraction((stop - first) * rate, coverage.sample_rate)
         directory = os.path.dirname(output_path) or "."
-        # Estimate uncompressed PCM plus the full ADTS copy if priming must be stripped.
         scratch = round(samples) * channels * (2 if sample_fmt == "s16" else 4) + 65536
-        if strip_delay:
-            scratch += coverage.sample_count * source_channels * 2
         if self.media_analysis:
             self.media_analysis.interruption.check_for_stop()
         if shutil.disk_usage(directory).free < scratch:
@@ -486,19 +472,7 @@ class TrackTimeline:
 
         with tempfile.TemporaryDirectory(dir=directory) as staging:
             pending = os.path.join(staging, os.path.basename(output_path))
-            adts_path = os.path.join(staging, "priming.aac") if strip_delay else None
-            if adts_path:
-                process_utils.raise_on_error(
-                    process_utils.start_process("ffmpeg", [
-                        "-y", "-i", stream_ref.path, "-map", source_map,
-                        "-c:a", "copy", "-f", "adts", adts_path,
-                    ], show_progress=True,
-                        progress_description=f"Extracting AAC bitstream from {progress_source}",
-                        logger=logger)
-                )
-                if self.media_analysis:
-                    self.media_analysis.interruption.check_for_stop()
-            args = ["-y", "-i", adts_path or stream_ref.path, "-map", "0:a:0" if adts_path else source_map]
+            args = ["-y", "-i", stream_ref.path, "-map", source_map]
             args += ["-filter:a", f"atrim=start_sample={first}:end_sample={stop},asetpts=PTS-STARTPTS"]
             if normalize_to is not None:
                 args += ["-ac", str(channels), "-ar", str(rate)]
