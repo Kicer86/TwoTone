@@ -1,40 +1,16 @@
-"""Track-timeline knowledge: where a stream's content really starts and how to
-decode it identically across ffmpeg builds.
+"""Plan track placement and measure playable audio on the source clock.
 
-This module owns the AAC encoder-delay (priming) story, told once:
+FFmpeg 9.1 applies MP4 edits and Matroska CodecDelay when decoding AAC.
+The probed stream start is already the first playable sample's time. Keep
+signed starts, even when they happen to differ by one encoder delay.
 
-AAC and similar lapped-transform codecs prepend ``initial_padding`` priming
-samples that must be skipped on decode.  Containers signal that delay in two
-ways: MP4/MOV carry it in an edit list that every ffmpeg build honours on
-decode, while Matroska uses *CodecDelay* — and builds disagree about it.  Some
-builds skip the priming automatically ("absorbing"), others decode it as real
-leading samples and report the stream's ``start_time`` one encoder-delay frame
-(~21 ms for AAC) too early ("exposing").  Every operation that decodes, places
-or re-encodes AAC audio must therefore be normalized, or the track shifts by
-one frame depending on which build happens to run.  Untouched audio remuxed
-together with the base video from the same Matroska container keeps its
-original timestamps and CodecDelay and does not enter this flow:
+For AAC-LC, count packet samples minus declared skip and discard padding.
+The stream and first packet can describe the same skip. Count it once.
+An old writer may omit the final discard. Keep those samples unless an
+explicit cut or MP4 edit establishes an earlier end.
 
-- ``aac_priming_exposed`` detects the running build's convention once per run.
-- ``audio_content_start_ms`` returns a stream's true content start,
-  independent of that convention.
-- Planning and mkvmerge use the first playable sample, including for
-  generated Matroska tracks. A negative probe timestamp caused solely by
-  CodecDelay does not shift the video or move the whole group. Plans that
-  need the build probe are resolved after confirmation.
-- ``decode_audio_stream_to_flac`` decodes audio with the priming removed
-  deterministically (via an ADTS remux that strips the CodecDelay signalling),
-  so every downstream step works in a priming-free FLAC domain and AAC is
-  encoded exactly once.
-- ``decoded_audio_duration_ms`` measures the playable samples after decoder
-  skip/discard padding instead of trusting a padded container duration.
-- ``audio_mkvmerge_normalization_reason`` says when a raw mkvmerge remux would
-  re-introduce the build dependency and why the FLAC-domain flow is required.
-
-The service also owns the plain stream-timeline helpers (ffprobe start/end
-offsets and the mkvmerge ``--sync`` computation) that the priming logic builds
-on.  Input files are read from the run's shared media probe, the same data
-analysis planned with; files generated during the run are probed directly.
+Input metadata comes from the shared analysis probe. Probe generated
+files directly and verify prepared FLAC sample counts before publication.
 """
 
 import json
@@ -89,7 +65,6 @@ class PreparationPlan:
     clocks: dict[str, FileClock]
     streams: tuple[StreamPreparation, ...]
     native_sync_ms: dict[str, int]
-    pending_aac_priming: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,7 +98,6 @@ class TrackTimeline:
         self._stream_info_cache: dict[tuple[str, str, int], dict[str, Any] | None] = {}
         self._coverage: dict[tuple[str, int], AudioCoverage] = {}
         self._input_file_ids: dict[str, int] = {}
-        self._aac_priming_exposed_cache: bool | None = None
 
     def set_input_file_ids(self, file_ids: dict[str, int]) -> None:
         self._input_file_ids = dict(file_ids)
@@ -183,29 +157,13 @@ class TrackTimeline:
         subtitles: Sequence[SubtitleStreamRef],
         alignment_paths: set[str],
         chapter_source: str | None,
-        *,
-        resolve_priming: bool = False,
     ) -> PreparationPlan:
-        """Plan from metadata. Resolve any pending AAC delay only at execution."""
+        """Plan all stream offsets from the shared input metadata."""
         base = video[0]
         selected: list[VideoStreamRef | AudioStreamRef | SubtitleStreamRef] = [*video, *audio, *subtitles]
         paths = {ref.path for ref in selected}
         if chapter_source:
             paths.add(chapter_source)
-        pending_priming = False
-
-        def presentation_start(path: str, stream: dict[str, Any] | None) -> int | None:
-            nonlocal pending_priming
-            start = self._start_ms(stream)
-            if (
-                start is not None and stream and stream.get("codec_name") == "aac"
-                and stream.get("initial_padding") and mkvmerge_preserves_start(path)
-            ):
-                if resolve_priming:
-                    start = self.audio_content_start_ms(stream, path)
-                else:
-                    pending_priming = True
-            return start
 
         origins: dict[str, int] = {}
         unknown = set()
@@ -236,7 +194,7 @@ class TrackTimeline:
                 if ref.path in alignment_paths:
                     continue
                 stream = self.stream_info(ref.path, kind, ref.ffprobe_stream_index)
-                start = presentation_start(ref.path, stream)
+                start = self._start_ms(stream)
                 if start is not None:
                     starts[ref.path, ref.ffprobe_stream_index] = start
                     # mov_text can have a zero-based empty sample before
@@ -279,12 +237,6 @@ class TrackTimeline:
             if mkvmerge_preserves_start(path) and path not in native_origins:
                 info = self.media_info(path)
                 start = self._start_ms(info.get("format"))
-                if start is not None and start < 0:
-                    # ffprobe may include CodecDelay in the container minimum.
-                    # mkvmerge sees the actual first block, even for omitted tracks.
-                    streams = info.get("streams", [])
-                    if any(self._start_ms(s) == start for s in streams):
-                        start = min(t for s in streams if (t := presentation_start(path, s)) is not None)
                 native_origins[path] = min(0, start or 0)
             elif path.lower().endswith((".mp4", ".mov", ".m4v")):
                 start = starts.get((path, step.original.ffprobe_stream_index))
@@ -293,7 +245,6 @@ class TrackTimeline:
         return PreparationPlan(
             clocks, tuple(steps),
             {path: clocks[path].to_output(start) for path, start in native_origins.items()},
-            pending_priming,
         )
 
     def audio_preparation(
@@ -451,8 +402,6 @@ class TrackTimeline:
         ffprobe_stream_index: int,
     ) -> int:
         if mkvmerge_preserves_start(path):
-            if stream_type == "audio":
-                return self.audio_content_start_ms(self.stream_info(path, stream_type, ffprobe_stream_index), path)
             return self.source_stream_start_offset_ms(path, stream_type, ffprobe_stream_index)
         return 0
 
@@ -468,65 +417,6 @@ class TrackTimeline:
         input_start_ms = self.mkvmerge_input_start_offset_ms(path, stream_type, ffprobe_stream_index)
         sync_offset_ms = desired_start_ms - input_start_ms
         return sync_offset_ms if sync_offset_ms else None
-
-    # --- AAC encoder-delay (priming) handling ----------------------------
-
-    def aac_priming_exposed(self) -> bool:
-        """Whether this ffmpeg build exposes AAC encoder-delay priming as a negative
-        container start time instead of absorbing it.
-
-        Builds disagree: some report a freshly encoded AAC stream's ``start_time`` as
-        ``-encoder_delay`` (priming exposed, kept in the decoded samples), others as 0
-        (priming absorbed).  The same convention applies when *reading* a source AAC
-        stream, so on exposing builds a positive-offset (asO) audio stream's reported
-        ``start_time`` is short by one frame (~21 ms) — which otherwise mis-places the
-        patched track by exactly that frame.  Detected once and cached per run.
-        """
-        if self._aac_priming_exposed_cache is None:
-            exposed = False
-            probe = self.workspace.unique_file("priming_probe", "mka")
-            try:
-                process_utils.raise_on_error(
-                    process_utils.start_process("ffmpeg", [
-                        "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
-                        "-t", "0.5", "-c:a", "aac", probe,
-                    ], logger=self.logger)
-                )
-                info = video_utils.get_video_full_info(probe, logger=self.logger)
-                stream: dict[str, Any] = next(
-                    (s for s in info.get("streams", []) if s.get("codec_type") == "audio"),
-                    {},
-                )
-                exposed = float(stream.get("start_time") or 0.0) < -0.001
-            except Exception:  # noqa: BLE001 - detection failure falls back to "absorbed"
-                exposed = False
-            finally:
-                if not self.workspace.keep and os.path.exists(probe):
-                    os.remove(probe)
-            self._aac_priming_exposed_cache = exposed
-        return self._aac_priming_exposed_cache
-
-    def audio_content_start_ms(self, stream: dict[str, Any] | None, path: str | None = None) -> int:
-        """Audio stream's true content start (ms), priming-convention independent.
-
-        On builds that expose AAC priming, the reported ``start_time`` is short by the
-        encoder delay; add it back so positive-offset placement matches absorbing
-        builds. Keep signed starts until final mux placement.
-        """
-        base = self.stream_start_offset_ms(stream)
-        if not stream or stream.get("codec_name") != "aac" or (path and not mkvmerge_preserves_start(path)):
-            return base
-        try:
-            pad = int(stream.get("initial_padding") or 0)
-            sample_rate = int(stream.get("sample_rate") or 0)
-            raw_start = float(stream.get("start_time") or 0.0)
-        except (TypeError, ValueError):
-            return base
-        if pad <= 0 or sample_rate <= 0:
-            return base
-        if not self.aac_priming_exposed():
-            return base
-        return round((raw_start + pad / sample_rate) * 1000)
 
     def decode_audio_stream_to_flac(
         self,
@@ -566,7 +456,7 @@ class TrackTimeline:
         # packet payload, including both CodecDelay and trailing padding.
         matroska = mkvmerge_preserves_start(stream_ref.path)
         strip_delay = matroska and codec == "aac" and coverage.first > 0
-        anchor = self.audio_content_start_ms(stream, stream_ref.path)
+        anchor = self.stream_start_offset_ms(stream)
         first = coverage.first if strip_delay else 0
         stop = first + coverage.sample_count
         if trim_end_ms is not None:

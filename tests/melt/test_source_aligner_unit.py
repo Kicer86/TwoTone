@@ -374,7 +374,7 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
         self.assertEqual(timeline.video_to_rebased_audio_ms(0), 12)
         self.assertEqual(timeline.rebased_audio_to_video_ms(12), 0)
 
-    def test_video_to_audio_timeline_uses_priming_aware_aac_content_start(self):
+    def test_video_to_audio_timeline_keeps_declared_aac_content_start(self):
         aligner = self._make_source_aligner()
         source_info = {
             "streams": [
@@ -385,13 +385,12 @@ class SourceAlignerUnitTest(MeltComponentFactories, unittest.TestCase):
                     "codec_name": "aac",
                     "initial_padding": 1024,
                     "sample_rate": "48000",
-                    "start_time": "0.500000",
+                    "start_time": "0.521000",
                 },
             ],
         }
 
-        with patch.object(video_utils, "get_video_full_info", return_value=source_info), \
-             patch.object(aligner.timeline, "aac_priming_exposed", return_value=True):
+        with patch.object(video_utils, "get_video_full_info", return_value=source_info):
             timeline = aligner._video_to_audio_timeline(
                 VideoStreamRef("/tmp/source.mkv", 0, 0, None),
                 AudioStreamRef("/tmp/source.mkv", 1, 1, "pol"),

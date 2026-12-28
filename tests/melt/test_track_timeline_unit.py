@@ -118,16 +118,7 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
 
         self.assertEqual(duration_ms, 1315)
 
-    @parameterized.expand([
-        ("absorbed", "0.500000", False),
-        ("exposed", "0.479000", True),
-    ])
-    def test_aac_trim_window_is_anchored_to_content_start(
-        self,
-        _name,
-        stream_start,
-        priming_exposed,
-    ):
+    def test_aac_trim_window_is_anchored_to_content_start(self):
         timeline = self._make_track_timeline()
         timeline._input_file_ids = {"/tmp/source.mkv": 1}
         calls = []
@@ -140,7 +131,7 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
                     "codec_name": "aac", "channels": 2,
                     "initial_padding": 1024,
                     "sample_rate": "48000",
-                    "start_time": stream_start,
+                    "start_time": "0.500000",
                 },
             ]
         }
@@ -150,7 +141,6 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
             return _FAKE_PROCESS_OK
 
         with patch.object(video_utils, "get_video_full_info", return_value=source_info), \
-             patch.object(timeline, "aac_priming_exposed", return_value=priming_exposed), \
              patch.object(timeline, "audio_coverage", return_value=AudioCoverage(48000, 1024, 480000000, None)), \
              patch.object(timeline, "_publish_flac"), \
              patch.object(process_utils, "start_process", side_effect=fake_start_process), \
@@ -195,7 +185,6 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
             return _FAKE_PROCESS_OK
 
         with patch.object(video_utils, "get_video_full_info", return_value=source_info), \
-             patch.object(timeline, "aac_priming_exposed", return_value=False), \
              patch.object(timeline, "audio_coverage", return_value=AudioCoverage(48000, 0, 480000000, None)), \
              patch.object(timeline, "_publish_flac"), \
              patch.object(process_utils, "start_process", side_effect=fake_start_process), \
@@ -294,8 +283,8 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
             self.assertEqual(timeline.source_stream_end_offset_ms("/tmp/source.mp4", "video", 0), 62832)
             self.assertEqual(timeline.source_stream_end_offset_ms("/tmp/source.mkv", "video", 0), 62832)
 
-    @parameterized.expand([("exposed", -21, True), ("absorbed", 0, False)])
-    def test_matroska_priming_is_not_a_leading_gap_or_a_mux_shift(self, _case, start, exposed):
+    @parameterized.expand([("zero", 0), ("early", -21)])
+    def test_matroska_priming_does_not_change_the_reported_start(self, _case, start):
         timeline = self._make_track_timeline()
         path = "base.mkv"
         info = {
@@ -309,16 +298,12 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
         video = VideoStreamRef(path, 0, 0, None)
         audio = AudioStreamRef(path, 1, 1, "eng")
         with patch.object(video_utils, "get_video_full_info", return_value=info), \
-             patch.object(timeline, "aac_priming_exposed", return_value=exposed) as probe:
-            preview = timeline.plan_preparation([video], [audio], [], set(), None)
-            self.assertTrue(preview.pending_aac_priming)
-            probe.assert_not_called()
-            self.assertIsNone(timeline.track_sync_offset_ms("normalized.mka", "audio", 1, 0))
+             patch.object(process_utils, "start_process", side_effect=AssertionError):
+            self.assertIsNone(timeline.track_sync_offset_ms("normalized.mka", "audio", 1, start))
             for tracks in ([audio], []):
-                plan = timeline.plan_preparation([video], tracks, [], set(), None, resolve_priming=True)
-                self.assertFalse(plan.pending_aac_priming)
-                self.assertEqual(plan.clocks[path].output_start_ms, 0)
-                self.assertEqual(plan.native_sync_ms[path], 0)
+                plan = timeline.plan_preparation([video], tracks, [], set(), None)
+                self.assertEqual(plan.clocks[path].output_start_ms, -start if tracks else 0)
+                self.assertEqual(plan.native_sync_ms[path], 0 if tracks else start)
 
     def test_track_sync_offset_compensates_for_mkvmerge_input_start(self):
         timeline = self._make_track_timeline()
@@ -533,7 +518,7 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
         samples = array("h", subprocess.check_output([
             "ffmpeg", "-v", "error", "-i", decoded, "-f", "s16le", "-",
         ]))
-        start = timeline.audio_content_start_ms(timeline.audio_stream_info(ref), path)
+        start = timeline.stream_start_offset_ms(timeline.audio_stream_info(ref))
         for expected in (4800, 60000):
             peak = max(range(expected - 1500, expected + 1500), key=lambda i: abs(samples[i]))
             self.assertGreater(abs(samples[peak]), 1000)

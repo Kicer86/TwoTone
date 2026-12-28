@@ -170,13 +170,6 @@ class MeltPerformer:
                 files_details = group.files_details
 
                 preparation = group.preparation
-                if preparation and preparation.pending_aac_priming:
-                    self.timeline.set_input_file_ids(file_ids)
-                    preparation = self.timeline.plan_preparation(
-                        video_streams, audio_streams, subtitle_streams, set(group.alignment_paths), group.chapter_source,
-                        resolve_priming=True,
-                    )
-
                 with self.workspace.staging_for(output) as staged_output:
                     # Convert streams to unified list (and patch audios if needed)
                     prepared_streams = self._prepare_stream_entries(
@@ -508,9 +501,7 @@ class MeltPerformer:
                 decision = decisions.get(audio_stream) if preparation else self.timeline.audio_preparation(
                     audio_stream, base_video.path, base_output_end_ms,
                 )
-                desired_start_ms = self.timeline.audio_content_start_ms(
-                    self.timeline.audio_stream_info(audio_stream), path,
-                )
+                desired_start_ms = self.timeline.stream_start_offset_ms(self.timeline.audio_stream_info(audio_stream))
                 if decision and decision.operation == "normalize":
                     self.logger.info(
                         "Preparing audio track #%d from file #%d for muxing: %s.",

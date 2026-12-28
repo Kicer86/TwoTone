@@ -102,7 +102,6 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
              patch.object(performer, "_base_audio_end_ms", return_value=None), \
              patch.object(performer.timeline, "source_stream_start_offset_ms", return_value=0), \
              patch.object(performer.timeline, "audio_stream_info", return_value={}), \
-             patch.object(performer.timeline, "audio_content_start_ms", return_value=0), \
              patch.object(performer.timeline, "track_sync_offset_ms", return_value=None), \
              patch.object(debug_routines, "log_coverage"):
             yield
@@ -859,7 +858,6 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
              patch.object(performer, "_base_audio_end_ms", return_value=6000), \
              patch.object(performer.timeline, "source_stream_start_offset_ms", return_value=0), \
              patch.object(performer.timeline, "source_stream_end_offset_ms", return_value=5900), \
-             patch.object(performer.timeline, "audio_content_start_ms", return_value=0), \
              patch.object(
                  performer.timeline,
                  "stream_info",
@@ -886,7 +884,6 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         with patch("twotone.tools.melt.melt_performer.planned_video_duration_ms", return_value=6000), \
              patch.object(performer, "_base_output_end_ms", return_value=6000), \
              patch.object(performer, "_base_audio_end_ms", return_value=5900), \
-             patch.object(performer.timeline, "audio_content_start_ms", return_value=0), \
              patch.object(performer.timeline, "source_stream_start_offset_ms", return_value=0), \
              patch.object(
                  performer.timeline,
@@ -964,7 +961,6 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
              patch.object(performer, "_base_output_end_ms", return_value=6000), \
              patch.object(performer, "_base_audio_end_ms", return_value=None), \
              patch.object(performer.timeline, "source_stream_end_offset_ms", return_value=5900), \
-             patch.object(performer.timeline, "audio_content_start_ms", return_value=0), \
              patch.object(performer.timeline, "stream_info", return_value={}), \
              patch.object(performer.timeline, "track_sync_offset_ms", return_value=None), \
              patch.object(performer.timeline, "audio_mkvmerge_normalization_reason", side_effect=normalization_reason), \
