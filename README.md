@@ -108,6 +108,8 @@ twotone concatenate --help
 
 The melt tool scans for duplicate video files and creates a single output using the best quality segments from each copy. Duplicates can be provided manually or taken from a Jellyfin server. Input files are kept intact by default.
 
+Use FFmpeg and ffprobe 9.1 or newer for `melt`. Older versions can fail on valid inputs or introduce timing errors. If either version is older or cannot be identified, `melt` warns once and continues.
+
 ```bash
 twotone melt --help
 ```

@@ -2,12 +2,13 @@ import argparse
 import logging
 import math
 import os
+import re
 from collections.abc import Iterable
 
 from overrides import override
 
 from ..tool import EmptyPlan, Plan, Tool, ToolRuntimeContext
-from ..utils import input_validation, media_analysis
+from ..utils import input_validation, media_analysis, process_utils
 from .duplicates_source import DuplicatesSource
 from .jellyfin import JellyfinSource
 from .melt_analyzer import MeltAnalyzer
@@ -17,6 +18,32 @@ from .melt_performer import MeltPerformer
 from .melt_plan import MeltPlan
 from .mapping_validation import DEFAULT_MAX_TEMPORARY_FRAME_OFFSET
 from .static_source import StaticSource
+
+
+def _warn_about_ffmpeg_versions(logger: logging.Logger) -> None:
+    minimum = (9, 1)
+    issues = []
+    for tool in ("ffmpeg", "ffprobe"):
+        result = process_utils.start_process(tool, ["-version"])
+        banner = re.match(rf"{tool} version (\S+)", result.stdout)
+        if result.returncode or not banner:
+            issues.append(f"{tool} (unknown version)")
+            continue
+
+        version = banner[1]
+        release = re.fullmatch(r"n?([0-9]+)\.([0-9]+)(?:\.[0-9]+)?(?:[-+].*)?", version)
+        if release:
+            if (int(release[1]), int(release[2])) < minimum:
+                issues.append(f"{tool} {version}")
+        else:
+            issues.append(f"{tool} {version} (unknown version)")
+
+    if issues:
+        logger.warning(
+            "MELT will continue with %s. Even valid inputs may fail unexpectedly or have timing errors. "
+            "Upgrade to FFmpeg and ffprobe %d.%d or newer.",
+            ", ".join(issues), *minimum,
+        )
 
 
 def _temporary_frame_offset_limit(value: str) -> float:
@@ -188,6 +215,7 @@ class MeltTool(Tool):
 
     @override
     def analyze(self, args, logger: logging.Logger, context: ToolRuntimeContext) -> Plan:
+        _warn_about_ffmpeg_versions(logger)
         if args.cache_dir:
             context.media_analysis.set_persistent_cache(
                 MeltCache(args.cache_dir, logger.getChild("cache")),
