@@ -230,8 +230,8 @@ class MeltPerformer:
 
                     regional = any(entry.regional for entry in streams_list_sorted)
                     if any(entry.regional and entry.stream_type == "audio" for entry in streams_list_sorted):
-                        # Give each AAC packet its own timestamp. Older demuxers
-                        # accumulate rounding error within a Matroska lace.
+                        # Even FFmpeg 9.1 can accumulate over one tick of
+                        # timestamp rounding within a Matroska lace.
                         generation_args.append("--disable-lacing")
                     collisions = uid_reassignments(group, streams_list_sorted) if regional else {}
                     if collisions:
