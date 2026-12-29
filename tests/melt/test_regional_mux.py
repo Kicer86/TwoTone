@@ -9,7 +9,7 @@ import numpy as np
 from parameterized import parameterized
 from scipy.io import wavfile
 
-from melt.helpers import MeltComponentFactories, decoded_sample_times_ms
+from melt.helpers import FFPROBE, MeltComponentFactories, decoded_sample_times_ms
 from twotone.tools.melt.melt_common import AttachmentRef, AudioStreamRef, MeltInputFiles, SubtitleStreamRef, VideoStreamRef
 from twotone.tools.melt.melt_plan import MeltGroupPlan, MeltTitlePlan
 from twotone.tools.melt.melt_performer import _PreparedStreams, _StreamEntry
@@ -189,7 +189,7 @@ class RegionalMuxTest(MeltComponentFactories, unittest.TestCase):
         self.assertEqual([(t["properties"]["language"], t["properties"]["default_track"])
                           for t in data["tracks"][1:]], [("eng", True), ("pol", False), ("pol", False)])
         cues = json.loads(subprocess.check_output([
-            "ffprobe", "-v", "error", "-select_streams", "s:0", "-show_packets", "-of", "json", str(output),
+            *FFPROBE, "-v", "error", "-select_streams", "s:0", "-show_packets", "-of", "json", str(output),
         ]))["packets"]
         if reverse:
             expected_cues = [(2800, 200), (3400, 600), (3500, 100), (4400, 500)]

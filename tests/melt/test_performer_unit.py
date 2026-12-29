@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from common import run_ffmpeg
 from parameterized import parameterized
 
-from melt.helpers import MeltComponentFactories, _FAKE_PROCESS_OK
+from melt.helpers import FFPROBE, MeltComponentFactories, _FAKE_PROCESS_OK
 from twotone.tools.melt import debug_routines, mapping_validation
 from twotone.tools.melt.audio_patcher import AudioPatchResult
 from twotone.tools.melt.static_source import StaticSource
@@ -769,7 +769,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
             ], expected_path=output)
         result, _ = self._mux_timed_tracks(performer, base, path, chapters=path, subtitles=True)
         data = json.loads(subprocess.check_output([
-            "ffprobe", "-v", "error", "-show_chapters", "-show_packets",
+            *FFPROBE, "-v", "error", "-show_chapters", "-show_packets",
             "-show_entries", "packet=stream_index,pts,duration", "-of", "json", result,
         ]))
         self.assertEqual(float(data["chapters"][0]["start_time"]), 0.5)
@@ -810,7 +810,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "video", 0), 3000)
         self.assertEqual(performer.timeline.source_stream_start_offset_ms(result, "audio", 1), 5000)
         chapters = json.loads(subprocess.check_output([
-            "ffprobe", "-v", "error", "-show_chapters", "-of", "json", result,
+            *FFPROBE, "-v", "error", "-show_chapters", "-of", "json", result,
         ]))["chapters"]
         self.assertEqual(float(chapters[0]["start_time"]), 3.5)
 
@@ -833,7 +833,7 @@ class MeltPerformerUnitTest(MeltComponentFactories, unittest.TestCase):
         if extension == "mkv" or audio_start == 0:
             def packets(file):
                 return subprocess.check_output([
-                    "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets",
+                    *FFPROBE, "-v", "error", "-select_streams", "a:0", "-show_packets",
                     "-show_data_hash", "sha256", "-show_entries",
                     "packet=data_hash:packet_side_data=skip_samples,discard_padding", "-of", "json", file,
                 ])

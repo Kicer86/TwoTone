@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from common import run_ffmpeg
 from parameterized import parameterized
 
-from melt.helpers import MeltComponentFactories, _FAKE_PROCESS_OK, decoded_sample_times_ms
+from melt.helpers import FFPROBE, MeltComponentFactories, _FAKE_PROCESS_OK, decoded_sample_times_ms
 from twotone.tools.melt.melt_common import AudioStreamRef, VideoStreamRef
 from twotone.tools.melt.track_timeline import AudioCoverage, TrackTimeline
 from twotone.tools.utils import media_analysis, process_utils, video_utils
@@ -489,7 +489,7 @@ class TrackTimelineUnitTest(MeltComponentFactories, unittest.TestCase):
             # Older Matroska muxers omit DiscardPadding. Check the full
             # packet span independently, then request the exact source end.
             packets = json.loads(subprocess.check_output([
-                "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_packets",
+                *FFPROBE, "-v", "error", "-select_streams", "a:0", "-show_packets",
                 "-show_entries", "packet=pts:packet_side_data=discard_padding", "-of", "json", path,
             ]))["packets"]
             discard = sum(side.get("discard_padding", 0) for side in packets[-1].get("side_data_list", []))

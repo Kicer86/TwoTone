@@ -32,6 +32,9 @@ from twotone.tools.tool import ToolRuntimeContext
 from twotone.tools.utils import generic_utils, media_analysis, video_utils
 from twotone.tools.utils.files_utils import Workspace
 
+# Independent probes also need AVIO to flush the last stdout write on Windows.
+FFPROBE = ("ffprobe", "-o", "pipe:1") if os.name == "nt" else ("ffprobe",)
+
 
 @dataclass(frozen=True)
 class _PanAndScanSegment:
@@ -71,7 +74,7 @@ def decoded_sample_times_ms(path: str, audio_index: int, rate: int, sample_count
     Measure from each decoded frame so real offsets and steps remain visible.
     """
     probe = json.loads(subprocess.check_output([
-        "ffprobe", "-v", "error", "-select_streams", f"a:{audio_index}", "-show_frames", "-show_streams",
+        *FFPROBE, "-v", "error", "-select_streams", f"a:{audio_index}", "-show_frames", "-show_streams",
         "-show_entries", "frame=pts_time,nb_samples:stream=sample_rate,channels", "-of", "json", path,
     ]))
     stream, = probe["streams"]
