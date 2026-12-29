@@ -6,6 +6,7 @@ from unittest.mock import Mock
 from twotone.tools.melt import mapping_validation, matching_analysis
 from twotone.tools.melt.matching_analysis import Discontinuity
 from twotone.tools.melt.pair_matcher import MappingRelation, SegmentsMappingResult
+from twotone.tools.melt.regional_matching import Clock, Gap, RegionalMapping
 
 
 def _frames(timestamps: list[int], frame_ids: list[int]) -> dict[int, dict]:
@@ -21,7 +22,7 @@ def _matching(**fields) -> SegmentsMappingResult:
         mapping=mapping,
         lhs_all_frames=fields.pop("lhs_all_frames", {}),
         rhs_all_frames=fields.pop("rhs_all_frames", {}),
-        relation=fields.pop("relation", MappingRelation.GENERIC),
+        relation=fields.pop("relation", MappingRelation.GLOBAL_LINEAR),
         lhs_fps=25.0,
         rhs_fps=25.0,
         **fields,
@@ -56,37 +57,64 @@ class MappingValidationTest(unittest.TestCase):
     def test_accepts_continuous_mapping(self):
         self._validate(_matching())
 
-    def test_refuses_generic_content_gap(self):
+    def test_internal_edits_cannot_be_authorized_by_temporary_offset_limit(self):
+        pairs = [(0, 0), (1000, 1000), (2000, 1800), (3000, 3000)]
+        steps = (Discontinuity(1000, 2000, 1000, 1800, 200),
+                 Discontinuity(2000, 3000, 1800, 3000, -200))
+        regional = RegionalMapping(
+            (), (Gap("lhs_only", (1200, 1200), (1400, 1200)), Gap("rhs_only", (2200, 2000), (2200, 2200))),
+            Clock(1, (0, -200, 0), 0, None), (), None, local_edits=True,
+        )
+        matching = _matching(
+            mapping=pairs, regional=regional, content_discontinuities=steps,
+            lhs_all_frames=_frames([l for l, _ in pairs], [0, 25, 50, 75]),
+            rhs_all_frames=_frames([r for _, r in pairs], [0, 25, 45, 75]),
+        )
+        with self.assertLogs("test.mapping_validation", "WARNING") as logs, \
+             self.assertRaisesRegex(RuntimeError, "internal edit"):
+            self._validate(matching, max_temporary_frame_offset=100)
+        self.assertNotIn("Accepting temporary", " ".join(logs.output))
+        self.assertNotIn("--max-temporary-frame-offset", " ".join(logs.output))
+
+    def test_regional_ratio_excludes_an_intermission_and_retains_speed_limits(self):
+        gap = Gap("rhs_only", (3000, 3000), (3000, 603000))
+        for tempo, reason in ((1, "internal edit"), (1.5, "1.500x"), (None, "internal edit")):
+            with self.subTest(tempo=tempo):
+                regional = RegionalMapping((), (gap,), Clock(tempo, (), None, None), (), None, local_edits=True)
+                matching = _matching(mapping=[(0, 0), (6000, 606000)], regional=regional,
+                                     relation=MappingRelation.UNRESOLVED)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    self._validate(matching)
+
+    def test_regional_ambiguity_pts_and_order_refuse_even_with_a_candidate_line(self):
+        regional = RegionalMapping((), (), Clock(1, (), 0, None), (), None)
+        for evidence, reason in (
+            (RegionalMapping((), (), regional.clock, (), "competing paths"), "competing paths"),
+            (RegionalMapping((), (), regional.clock, (TIMING_STEP,), None), "PTS step"),
+            (RegionalMapping((), (Gap("unresolved", (1000, 1000), (2000, 3000)),),
+                             regional.clock, (), None), "unresolved gap"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
+                self._validate(_matching(regional=evidence), max_temporary_frame_offset=100)
+        with self.assertRaisesRegex(RuntimeError, "order.*2000"):
+            self._validate(_matching(mapping=[(0, 0), (1000, 2000), (2000, 1000), (3000, 3000)]))
+
+    def test_refuses_unresolved_relation_with_its_reason(self):
+        reason = "50% of 20 matched pairs lie off the best line (limit 25%)"
         with self.assertLogs("test.mapping_validation", level="ERROR"), \
              self.assertRaises(RuntimeError) as raised:
             self._validate(
-                _matching(generic_content_discontinuities=(GAP,)),
-                consumer="subtitle",
+                _matching(
+                    relation=MappingRelation.UNRESOLVED,
+                    unresolved_reason=reason,
+                ),
                 context_label="output #3",
             )
         self.assertIn(
             "Content matching failed for output #3: "
-            "base file #1 ↔ source file #2.",
+            "base file #1 ↔ source file #2. Cannot align audio: the matched video "
+            f"content does not support one time offset with a constant playback speed ({reason}).",
             str(raised.exception),
-        )
-        self.assertIn(
-            "holes in the scene sequence", str(raised.exception),
-        )
-
-    def test_timing_step_is_reported_before_content_gaps(self):
-        with self.assertLogs("test.mapping_validation", level="ERROR"), \
-             self.assertRaises(RuntimeError) as raised:
-            self._validate(_matching(
-                timing_discontinuities=(TIMING_STEP,),
-                generic_content_discontinuities=(GAP,),
-            ), context_label="episode #4")
-        self.assertIn(
-            "Content matching failed for episode #4: "
-            "base file #1 ↔ source file #2.",
-            str(raised.exception),
-        )
-        self.assertIn(
-            "Unsupported audio timeline discontinuity", str(raised.exception),
         )
 
     def test_temporary_frame_offset_limit_allows_only_compensated_excursion(self):
@@ -129,6 +157,18 @@ class MappingValidationTest(unittest.TestCase):
              self.assertRaisesRegex(RuntimeError, "local frame-sequence difference"):
             self._validate(matching(gaps[:1]), max_temporary_frame_offset=5.0)
         dump.assert_called_once_with(gaps[:1])
+
+        # A return to the same decoded offset alone cannot explain two
+        # same-direction residuals, or an independent PTS defect.
+        for result, reason in (
+            (matching([gaps[0], gaps[1]._replace(deficit_ms=200)]), "local frame-sequence difference"),
+            (matching([gaps[0], gaps[1]._replace(deficit_ms=-80)]), "local frame-sequence difference"),
+            (matching(gaps)._replace(timing_discontinuities=(TIMING_STEP,)), "PTS step"),
+        ):
+            with self.subTest(reason=reason), self.assertLogs("test.mapping_validation", "WARNING") as logs, \
+                 self.assertRaisesRegex(RuntimeError, reason):
+                self._validate(result, max_temporary_frame_offset=5)
+            self.assertNotIn("Accepting temporary", " ".join(logs.output))
 
     def test_default_temporary_frame_offset_limit_rejects_three_frames(self):
         lhs_timestamps = [0, 1000, 2000, 3000]
@@ -268,7 +308,7 @@ class MappingValidationTest(unittest.TestCase):
     def test_refuses_an_implausible_speed_change_for_any_relation(self):
         for relation, mapping in (
             (MappingRelation.GLOBAL_LINEAR, [(0, 0), (30000, 12000), (60000, 24000)]),
-            (MappingRelation.GENERIC, [(0, 0), (30000, 45000), (60000, 90000)]),
+            (MappingRelation.UNRESOLVED, [(0, 0), (30000, 45000), (60000, 90000)]),
         ):
             with self.subTest(relation=relation), \
                  self.assertRaises(RuntimeError) as raised:

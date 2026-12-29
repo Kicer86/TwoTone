@@ -6,10 +6,14 @@ import os
 import shutil
 
 from datetime import datetime, timezone
+from fractions import Fraction
 from typing import Any
 
+from ..utils.media_analysis import FrameTimeline, SceneCandidate
+from ..utils.video_utils import FrameObservation
 
-_CACHE_FORMAT_VERSION = 6  # v6 stores scene timestamps from exact PTS/time-base stats.
+
+_CACHE_FORMAT_VERSION = 7  # Ordered filter observations instead of rounded keys.
 
 
 class MeltCache:
@@ -28,31 +32,46 @@ class MeltCache:
 
     # -- public API ----------------------------------------------------------
 
-    def load_scene_candidates(
-        self,
-        video_path: str,
-    ) -> list[tuple[int, float]] | None:
+    def load_scene_candidates(self, video_path: str) -> tuple[SceneCandidate, ...] | None:
         data = self._load_json(video_path, "scene_candidates.json")
         if data is None:
             return None
-        return [(int(timestamp), float(score)) for timestamp, score in data]
+        return tuple(
+            SceneCandidate(ms, score, FrameObservation(ordinal, pts, Fraction(base)))
+            for ms, score, ordinal, pts, base in data
+        )
 
-    def save_scene_candidates(
-        self,
-        video_path: str,
-        candidates: list[tuple[int, float]],
-    ) -> None:
-        self._save_json(video_path, "scene_candidates.json", candidates, indent=2)
+    def save_scene_candidates(self, video_path: str, candidates: tuple[SceneCandidate, ...]) -> None:
+        rows = []
+        for candidate in candidates:
+            frame = candidate.observation
+            assert frame is not None
+            rows.append((candidate.timestamp_ms, candidate.score, frame.frame_id, frame.pts, str(frame.time_base)))
+        self._save_json(video_path, "scene_candidates.json", rows)
 
-    def load_frame_probes(self, video_path: str) -> dict[int, Any] | None:
+    def load_frame_probes(self, video_path: str) -> FrameTimeline | None:
         data = self._load_json(video_path, "frame_probes.json")
         if data is None:
             return None
-        return {int(k): v for k, v in data.items()}
+        bases = [Fraction(base) for base in data["bases"]]
+        return FrameTimeline(
+            tuple(FrameObservation(n, pts, bases[b]) for n, pts, b in data["entries"]),
+            Fraction(data["origin"]) if data["origin"] is not None else None,
+            Fraction(data["end"]) if data["end"] is not None else None,
+        )
 
-    def save_frame_probes(self, video_path: str, probes: dict[int, dict]) -> None:
-        serializable = {str(k): v for k, v in probes.items()}
-        self._save_json(video_path, "frame_probes.json", serializable, indent=2)
+    def save_frame_probes(self, video_path: str, probes: FrameTimeline) -> None:
+        bases: dict[Fraction, int] = {}
+        entries = [
+            (frame.frame_id, frame.pts, bases.setdefault(frame.time_base, len(bases)))
+            for frame in probes.entries
+        ]
+        self._save_json(video_path, "frame_probes.json", {
+            "origin": str(probes.origin) if probes.origin is not None else None,
+            "end": str(probes.stream_end) if probes.stream_end is not None else None,
+            "bases": list(map(str, bases)),
+            "entries": entries,
+        })
 
     def load_scene_frames(
         self,

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import ClassVar
 from unittest.mock import patch
 
+from common import run_twotone
 from twotone import twotone
 from twotone.completion import build_bash_completion
 
@@ -143,7 +144,7 @@ class CompletionRefreshTest(unittest.TestCase):
             "_completion_version",
             return_value="test-version",
         )
-        self.version.start()
+        self.completion_version = self.version.start()
         self.addCleanup(self.version.stop)
 
     def completion_path(self) -> Path:
@@ -185,6 +186,17 @@ class CompletionRefreshTest(unittest.TestCase):
             twotone.execute(["--help"])
 
         refresh.assert_called_once()
+
+    def test_run_twotone_leaves_installed_completion_alone(self):
+        completion = self.completion_path()
+        completion.parent.mkdir(parents=True)
+        completion.write_text("# stale completion\n", encoding="utf-8")
+
+        with patch.object(twotone.process_utils, "ensure_tools_exist"):
+            run_twotone("merge", [self.data_directory.name])
+
+        self.completion_version.assert_not_called()
+        self.assertEqual(completion.read_text(encoding="utf-8"), "# stale completion\n")
 
     def test_install_does_not_refresh_before_overwriting_completion(self):
         with patch.object(twotone, "_refresh_completion_if_installed") as refresh:

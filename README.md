@@ -108,9 +108,33 @@ twotone concatenate --help
 
 The melt tool scans for duplicate video files and creates a single output using the best quality segments from each copy. Duplicates can be provided manually or taken from a Jellyfin server. Input files are kept intact by default.
 
+Use FFmpeg and ffprobe 9.1 or newer for `melt`. Older versions can fail on valid inputs or introduce timing errors. If either version is older or cannot be identified, `melt` warns once and continues.
+
 ```bash
 twotone melt --help
 ```
+
+<details>
+<summary>Technical references for melt contributors</summary>
+
+- **Input timing.** [FFmpeg stream copying](https://ffmpeg.org/ffmpeg.html#Streamcopy),
+  [frame-rate conversion](https://ffmpeg.org/ffmpeg-filters.html#fps) and the
+  [Matroska element definitions](https://www.matroska.org/technical/elements.html)
+  explain why remuxing, repeating a displayed image and accounting for codec delay
+  require separate handling.
+- **Picture geometry.** [Lowe, Distinctive Image Features from Scale-Invariant Keypoints](https://www.cs.ubc.ca/~lowe/papers/ijcv04.pdf)
+  describes local feature matching across scale changes.
+  [ViSiL](https://arxiv.org/abs/1908.07410) explores regional similarity across video sequences.
+- **Matching different edits.** [Tan et al., Temporal Network](https://ink.library.smu.edu.sg/sis_research/6319/)
+  models multiple partial matches. [Kappeler et al., Block Based Video Alignment](https://miliadis.github.io/papers/ICIP_video_align.pdf)
+  uses keyframes to narrow the search for frame-level correspondences in full-length films.
+- **Implementations to compare.** [VCSL](https://github.com/alipay/VCSL) provides
+  segment localization benchmarks. [vs_align](https://github.com/pifroggi/vs_align)
+  demonstrates spatial and temporal alignment in VapourSynth.
+
+These are design references. Running melt does not require the research implementations.
+
+</details>
 
 #### Miscellaneous utilities
 

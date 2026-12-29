@@ -8,6 +8,7 @@ on:
     paths:
       - 'twotone/**'
       - 'tests/**'
+      - 'scripts/**'
       - 'requirements.txt'
       - '.github/workflows/unittests.yml'
       - '.github/actions/**'
@@ -15,6 +16,7 @@ on:
     paths:
       - 'twotone/**'
       - 'tests/**'
+      - 'scripts/**'
       - 'requirements.txt'
       - '.github/workflows/unittests.yml'
       - '.github/actions/**'
@@ -24,7 +26,33 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
+  resolve:
+    name: Resolve stable FFmpeg
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.ffmpeg.outputs.release }}
+      baseline: ${{ steps.ffmpeg.outputs.baseline }}
+    steps:
+    - uses: actions/checkout@v4
+    - id: ffmpeg
+      run: python3 scripts/ci_ffmpeg.py resolve
+
+  baseline:
+    name: FFmpeg baseline smoke tests
+    needs: resolve
+    if: needs.resolve.outputs.release != needs.resolve.outputs.baseline
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - uses: ./.github/actions/setup-media-tools
+      with:
+        release: ${{ needs.resolve.outputs.baseline }}
+
   tests:
+    needs: resolve
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -41,41 +69,32 @@ jobs:
     - name: Set up Python environment
       uses: ./.github/actions/setup-python-project
 
-    - name: Install required tools (Linux)
-      if: runner.os == 'Linux'
-      run: |
-        sudo apt-get update && \
-        sudo apt-get install -y \
-          exiftool \
-          ffmpeg \
-          mkvtoolnix
-
-    - name: Install required tools (macOS)
-      if: runner.os == 'macOS'
-      run: |
-        brew update && \
-        brew install exiftool ffmpeg mkvtoolnix
-
-    - name: Install required tools (Windows)
-      if: runner.os == 'Windows'
-      shell: pwsh
-      run: |
-        choco install -y exiftool ffmpeg mkvtoolnix.portable
+    - uses: ./.github/actions/setup-media-tools
+      with:
+        release: ${{ needs.resolve.outputs.release }}
 
     - name: Run unit tests
+      shell: bash
+      env:
+        TWOTONE_TEST_CACHE_DIR: ${{ runner.temp }}/fixtures/${{ needs.resolve.outputs.release }}/${{ matrix.os }}-${{ runner.arch }}-${{ matrix.shard }}
       run: |
         python scripts/run_tests.py --durations 50 --shard-count 2 --shard-index ${{ matrix.shard }} tests
 
   tests-complete:
     name: Tests complete
     if: ${{ always() }}
-    needs: tests
+    needs: [resolve, baseline, tests]
     runs-on: ubuntu-latest
 
     steps:
-    - name: Verify all test shards passed
+    - name: Verify FFmpeg setup, smoke checks and all test shards passed
+      env:
+        RESOLUTION: ${{ needs.resolve.result }}
+        SHARDS: ${{ needs.tests.result }}
+        BASELINE: ${{ needs.baseline.result }}
+        EXPECTED_BASELINE: ${{ needs.resolve.outputs.release == needs.resolve.outputs.baseline && 'skipped' || 'success' }}
       run: |
-        if [ "${{ needs.tests.result }}" != "success" ]; then
-          echo "One or more test shards did not complete successfully."
-          exit 1
-        fi
+        echo "Release resolution $RESOLUTION, shards $SHARDS, baseline $BASELINE (expected $EXPECTED_BASELINE)"
+        test "$RESOLUTION" = success
+        test "$SHARDS" = success
+        test "$BASELINE" = "$EXPECTED_BASELINE"

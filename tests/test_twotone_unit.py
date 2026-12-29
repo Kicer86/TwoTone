@@ -2,6 +2,7 @@ import io
 import logging
 import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import dataclass
@@ -482,6 +483,57 @@ class RuntimeVersionTest(unittest.TestCase):
                 ensure_tools.call_args.args[0],
                 ["ffmpeg", "ffprobe", "mkvmerge"],
             )
+
+
+class MeltVersionTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+        self.options = ["-w", os.path.join(self.directory, "work"), "--validate-inputs", "off"]
+        self.melt = [*self.options, "melt", "-o", self.directory]
+        completion = patch.object(twotone, "_refresh_completion_if_installed")
+        completion.start()
+        self.addCleanup(completion.stop)
+
+    def test_checks_both_versions_on_each_invocation(self):
+        for ffmpeg, ffprobe, expected in (
+            ("9.1", "n9.1", ()),
+            ("9.10.1", "10.0", ()),
+            ("8.1.2", "9.1", ("ffmpeg 8.1.2",)),
+            ("9.2", "9.0", ("ffprobe 9.0",)),
+            ("N-123456-gabcdef", "9.1", ("ffmpeg", "N-123456-gabcdef", "unknown")),
+            ("n9.0", "git-2026-01-02", ("ffmpeg n9.0", "ffprobe", "unknown")),
+        ):
+            versions = [
+                process_utils.ProcessResult(0, f"ffmpeg version {ffmpeg} Copyright\n", ""),
+                process_utils.ProcessResult(0, f"ffprobe version {ffprobe} Copyright\n", ""),
+            ]
+            with self.subTest(ffmpeg=ffmpeg, ffprobe=ffprobe), \
+                 patch.object(twotone.shutil, "which", side_effect=lambda tool: tool), \
+                 patch.object(process_utils, "start_process", side_effect=versions) as probe, \
+                 self.assertLogs("TwoTone.melt", level="INFO") as logged:
+                twotone.execute(self.melt)
+                self.assertEqual(probe.call_count, 2)
+                warnings = [r.getMessage() for r in logged.records if r.levelno >= logging.WARNING]
+                self.assertEqual(len(warnings), int(bool(expected)))
+                for detail in expected:
+                    self.assertIn(detail, warnings[0])
+
+    def test_missing_tool_still_fails_before_version_checks(self):
+        for missing in ("ffmpeg", "ffprobe"):
+            with self.subTest(missing=missing), \
+                 patch.object(twotone.shutil, "which", side_effect=lambda tool: None if tool == missing else tool), \
+                 patch.object(process_utils, "start_process") as probe:
+                with self.assertRaisesRegex(RuntimeError, f"^{missing} not found in PATH$"):
+                    twotone.execute(self.melt)
+                probe.assert_not_called()
+
+    def test_concatenate_does_not_probe_versions(self):
+        with patch.object(twotone.shutil, "which", side_effect=lambda tool: tool), \
+             patch.object(process_utils, "start_process") as probe:
+            twotone.execute([*self.options, "concatenate", self.directory])
+            probe.assert_not_called()
 
 
 class DeleteWarningTest(unittest.TestCase):

@@ -36,9 +36,10 @@ from .melt_common import (
     VideoStreamRef,
     content_video_tracks,
     file_tracks,
-    video_track_duration_ms,
+    planned_video_duration_ms,
 )
 from .pair_matcher import PairMatcher, SegmentsMappingResult
+from .regional_placement import PlacementPlan
 from .subtitle_alignment import SubtitleAlignment
 from .track_timeline import TrackTimeline
 
@@ -58,6 +59,7 @@ class AlignmentGroup:
     # Validated PairMatcher mappings by source path, filled before any track
     # is aligned.
     aligned_sources: dict[str, SegmentsMappingResult] = field(default_factory=dict)
+    placements: dict[str, PlacementPlan] = field(default_factory=dict)
 
 
 class SourceAligner:
@@ -138,7 +140,7 @@ class SourceAligner:
         matching = group.aligned_sources[audio_stream.path]
         with self.workspace.scoped_dir("audio_patch") as mwd, \
              generic_utils.TqdmBouncingBar(desc="Processing", **generic_utils.get_tqdm_defaults()):
-            plan = self._plan_audio(base_video, source_video, matching)
+            plan = self._plan_audio(base_video, source_video, matching, group.placements.get(audio_stream.path))
             strategy = plan.strategy
             mapping = plan.mapping
 
@@ -158,6 +160,12 @@ class SourceAligner:
                 "patched_audio",
                 audio_stream.ffprobe_stream_index,
             )
+            # The output interval uses matcher coordinates. A probed audio
+            # end is absolute, whereas the planned video length is a span.
+            lhs_span = matching.lhs_frame_span
+            output_end = base_duration + (lhs_span.first_ms if lhs_span else 0)
+            if strategy == AudioStrategy.UNSCALED and base_audio_end is not None:
+                output_end = base_audio_end - self._mapping_to_video_ms(base_video, lhs_span)
             request = self._create_audio_patch_request(
                 mwd,
                 base_video,
@@ -169,11 +177,7 @@ class SourceAligner:
                 base_duration,
                 matching=matching,
                 fill_gaps_from_base=self.fill_audio_gaps,
-                output_end_ms=(
-                    base_audio_end
-                    if strategy == AudioStrategy.UNSCALED and base_audio_end is not None
-                    else base_duration
-                ),
+                output_end_ms=output_end,
             )
             result = self.audio_patcher.execute(request)
             self.logger.info("  Desired audio start: %d ms", result.timeline_start_ms)
@@ -195,6 +199,7 @@ class SourceAligner:
         return self.subtitle_alignment.align(
             subtitle_stream,
             matching,
+            placement=group.placements.get(subtitle_stream.path),
             details=details,
             subtitle_format=subtitle_format,
             description=description,
@@ -216,7 +221,6 @@ class SourceAligner:
         consumer: str,
     ) -> None:
         """Match *source_path*, report its coverage and keep it if it is safe."""
-        assert group.base_duration_ms is not None
         base_path = group.base_video.path
         file_ids = group.file_ids
         # A refusal writes the matcher's diagnostics into its working
@@ -234,34 +238,44 @@ class SourceAligner:
                         logger=self.logger,
                     ) from error
 
-            if matching.mapping:
-                source_duration_ms = video_track_duration_ms(
-                    source_path,
-                    group.files_details,
-                    logger=self.logger,
-                )
-                assert source_duration_ms is not None
-                debug_routines.log_coverage(
-                    self.logger,
-                    matching.mapping,
-                    group.base_duration_ms,
-                    source_duration_ms,
-                    matching.lhs_fps,
-                    matching.rhs_fps,
-                    file_ids[base_path],
-                    file_ids[source_path],
-                )
-
-            mapping_validation.validate_mapping(
+            report = debug_routines.log_coverage(
+                self.logger,
                 matching,
-                consumer=consumer,
-                lhs_id=file_ids[base_path],
-                rhs_id=file_ids[source_path],
-                max_temporary_frame_offset=self.max_temporary_frame_offset,
-                logger=self.logger,
-                context_label=group.context_label,
+                group.base_duration_ms,
+                planned_video_duration_ms(source_path, group.files_details),
+                file_ids[base_path],
+                file_ids[source_path],
             )
+            try:
+                placement = mapping_validation.validate_mapping(
+                    matching,
+                    allow_regional=source_path in group.alignment_paths,
+                    consumer=consumer,
+                    lhs_id=file_ids[base_path],
+                    rhs_id=file_ids[source_path],
+                    max_temporary_frame_offset=self.max_temporary_frame_offset,
+                    logger=self.logger,
+                    context_label=group.context_label,
+                )
+                if consumer == "audio" and group.base_duration_ms is None:
+                    raise mapping_validation.matching_failure_error(
+                        "Cannot align audio: base video duration is unknown.",
+                        lhs_id=file_ids[base_path],
+                        rhs_id=file_ids[source_path],
+                        context_label=group.context_label,
+                        logger=self.logger,
+                    )
+            except RuntimeError:
+                if self.workspace.keep and report is not None:
+                    debug = debug_routines.DebugRoutines(mwd, matching.lhs_all_frames, matching.rhs_all_frames)
+                    try:
+                        self.logger.info("Regional evidence: %s", debug.dump_regional(report))
+                    except OSError as error:
+                        self.logger.warning("Could not save regional evidence: %s", error)
+                raise
         group.aligned_sources[source_path] = matching
+        if placement is not None:
+            group.placements[source_path] = placement
 
     def _pair_match(
         self,
@@ -293,32 +307,25 @@ class SourceAligner:
         base_video: VideoStreamRef,
         source_video: VideoStreamRef,
         matching: SegmentsMappingResult,
+        placement: PlacementPlan | None = None,
     ) -> audio_strategy.AudioPlan:
         """Probe the facts the audio strategy needs and plan the patch."""
         lhs_span, rhs_span = matching.lhs_frame_span, matching.rhs_frame_span
         plan = audio_strategy.plan_audio(
             matching,
-            tempo_ratio=self._effective_tempo_ratio(
+            placement=placement,
+            tempo_ratio=None if placement else self._effective_tempo_ratio(
                 base_video.path,
                 source_video.path,
                 lhs_span,
                 rhs_span,
             ),
-            stream_bias_ms=(
+            stream_bias_ms=0 if placement else (
                 self._mapping_to_video_ms(base_video, lhs_span)
                 - self._mapping_to_video_ms(source_video, rhs_span)
             ),
         )
         self.logger.info("  Audio strategy: %s", plan.strategy.value)
-        mapping = plan.mapping
-        if plan.collapsed_linear_mapping:
-            self.logger.info(
-                "  Collapsed linear audio mapping: using %s-%s ↔ %s-%s",
-                generic_utils.ms_to_time(mapping[0][0]),
-                generic_utils.ms_to_time(mapping[-1][0]),
-                generic_utils.ms_to_time(mapping[0][1]),
-                generic_utils.ms_to_time(mapping[-1][1]),
-            )
         if plan.unscaled_shift_ms:
             self.logger.info(
                 "  Unscaled timeline shift: %+d ms (matched content offset)",
@@ -341,11 +348,15 @@ class SourceAligner:
         fill_gaps_from_base: bool,
         output_end_ms: int | None = None,
     ) -> AudioPatchRequest:
-        if not plan.mapping:
+        if plan.placement:
+            target = TimelineInterval(round(plan.placement.regions[0].base_start),
+                                      round(plan.placement.regions[-1].base_end))
+        elif plan.mapping:
+            segment = segment_range(plan.mapping)
+            target = TimelineInterval(segment.lhs_start, segment.lhs_end)
+        else:
             raise RuntimeError("Cannot patch audio without matched frame pairs.")
 
-        mapping_tuple = tuple(plan.mapping)
-        segment = segment_range(mapping_tuple)
         lhs_span = matching.lhs_frame_span if matching is not None else None
         rhs_span = matching.rhs_frame_span if matching is not None else None
         source_timeline = self._video_to_audio_timeline(source_video, source_audio, rhs_span)
@@ -359,17 +370,18 @@ class SourceAligner:
             output_path=output_path,
             source_audio=source_audio,
             base_audio=base_audio,
-            mapping=mapping_tuple,
-            target_interval=TimelineInterval(segment.lhs_start, segment.lhs_end),
-            output_interval=TimelineInterval(0, output_end_ms if output_end_ms is not None else base_duration_ms),
+            mapping=tuple(plan.mapping),
+            placement=plan.placement,
+            target_interval=target,
+            output_interval=TimelineInterval(
+                lhs_span.first_ms if plan.placement and lhs_span else 0,
+                output_end_ms if output_end_ms is not None else base_duration_ms,
+            ),
             source_timeline=source_timeline,
             base_timeline=base_timeline,
             fill_gaps_from_base=fill_gaps_from_base,
-            lhs_frames=matching.lhs_all_frames if matching is not None else {},
-            rhs_frames=matching.rhs_all_frames if matching is not None else {},
             strategy=plan.strategy,
             output_mapping_to_video_ms=self._mapping_to_video_ms(base_video, lhs_span),
-            segment_count=plan.segment_count,
             unscaled_shift_ms=plan.unscaled_shift_ms,
         )
 
@@ -406,7 +418,7 @@ class SourceAligner:
         audio_info = self.timeline.audio_stream_info(audio_stream)
         return VideoToAudioTimeline(
             mapping_to_video_ms=self._mapping_to_video_ms(video_stream, frame_span),
-            audio_content_start_ms=self.timeline.audio_content_start_ms(audio_info),
+            audio_content_start_ms=self.timeline.stream_start_offset_ms(audio_info),
             audio_content_end_ms=self.timeline.stream_end_offset_ms(audio_info),
         )
 

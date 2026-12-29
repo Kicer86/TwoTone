@@ -3,7 +3,7 @@ import argparse
 import logging
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from twotone.tools.melt.melt_common import (
     AudioStreamRef,
@@ -13,7 +13,7 @@ from twotone.tools.melt.melt_common import (
 )
 from twotone.tools.melt.melt_plan import MeltGroupPlan, MeltPlan, MeltTitlePlan
 from twotone.tools.melt.melt_tool import MeltTool
-from twotone.tools.utils import input_validation, media_analysis
+from twotone.tools.utils import input_validation, media_analysis, process_utils
 
 
 class MeltPlanMediaAnalysisTest(unittest.TestCase):
@@ -223,7 +223,13 @@ class MeltToolContextTest(unittest.TestCase):
             fill_audio_gaps=False,
         )
 
-        with patch("twotone.tools.melt.melt_tool.os.path.exists", return_value=True), \
+        versions = [
+            process_utils.ProcessResult(0, "ffmpeg version n8.0.1 Copyright\n", ""),
+            process_utils.ProcessResult(0, "ffprobe version 9.0.2-1ubuntu1 Copyright\n", ""),
+        ]
+        with patch.object(process_utils, "start_process", side_effect=versions) as probe, \
+             self.assertLogs(logger, level="WARNING") as logged, \
+             patch("twotone.tools.melt.melt_tool.os.path.exists", return_value=True), \
              patch("twotone.tools.melt.melt_tool.StaticSource") as source, \
              patch("twotone.tools.melt.melt_tool.MeltAnalyzer") as analyzer, \
              patch("twotone.tools.melt.melt_tool.MeltPerformer") as performer, \
@@ -234,6 +240,12 @@ class MeltToolContextTest(unittest.TestCase):
             plan = tool.analyze(args, logger, context)
             tool.perform(args, logger, context, plan)
 
+        self.assertEqual(probe.call_args_list, [call("ffmpeg", ["-version"]), call("ffprobe", ["-version"])])
+        self.assertEqual(len(logged.records), 1)
+        warning = logged.records[0].getMessage()
+        for detail in ("ffmpeg n8.0.1", "ffprobe 9.0.2-1ubuntu1", "valid inputs", "timing", "9.1", "upgrade"):
+            self.assertIn(detail, warning.lower())
+        performer.return_value.process_duplicates.assert_called_once_with(plan.items)
         context.media_analysis.set_persistent_cache.assert_called_once_with(cache.return_value)
         self.assertIs(analyzer.call_args.args[2], context)
         analyzer.return_value.analyze_duplicates.assert_called_once_with(

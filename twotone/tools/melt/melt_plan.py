@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..utils import input_validation, language_utils, media_analysis
+from .track_timeline import PreparationPlan
 from .melt_common import (
     AttachmentRef,
     AudioStreamRef,
@@ -31,6 +32,7 @@ class MeltGroupPlan:
     alignment_paths: tuple[str, ...] = ()
     media_analysis_requests: tuple[media_analysis.MediaAnalysisRequest, ...] = ()
     issue: str | None = None
+    preparation: PreparationPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -214,6 +216,16 @@ class MeltPlan:
                     logger.info("%sInputs: %s", prefix, references)
 
                 self._render_group_streams(logger, group, prefix)
+                if group.preparation:
+                    for step in group.preparation.streams:
+                        ref = step.original
+                        clock = group.preparation.clocks[ref.path]
+                        logger.info(
+                            "%sFile #%d track #%d: %s (%s), video origin %d -> %d ms, verification: %s",
+                            prefix, input_files.id_for(ref.path), ref.mkvmerge_track_id,
+                            step.operation, step.reason, clock.video_start_ms, clock.output_start_ms,
+                            step.verification,
+                        )
                 if group.chapter_source:
                     logger.info(
                         "%sChapters: used from file #%d",

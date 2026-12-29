@@ -41,6 +41,12 @@ def start_process(
         if opt not in args:
             args.insert(0, opt)
 
+    windows = platform.system() == "Windows"
+    if windows and process == "ffprobe" and "-o" not in args:
+        # Windows can lose the final stdio buffer on exit. AVIO flushes it
+        # explicitly while still writing to the same stdout pipe.
+        args = ["-o", "pipe:1", *args]
+
     if show_progress and process == "ffmpeg":
         args = ["-progress", "pipe:2", "-nostats", *args]
 
@@ -59,13 +65,14 @@ def start_process(
         "cwd": cwd,
     }
 
-    if platform.system() == "Windows":
+    if windows:
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         popen_kwargs["preexec_fn"] = os.setsid
 
     sub_process = subprocess.Popen(command, **popen_kwargs)
 
+    captured_stdout: list[str] = []
     captured_stderr: list[str] = []
     stdout: str | None = None
     stderr: str | None = None
@@ -98,7 +105,7 @@ def start_process(
                                 pbar.update(current_time - last_time)
                                 last_time = current_time
         elif process == "mkvmerge" and sub_process.stdout:
-            progress_pattern = re.compile(r"\w:\s*(\d+)%")
+            progress_pattern = re.compile(r"^\w+:\s*(\d+)%$")
             with tqdm(desc="Muxing", unit="%", total=100, **generic_utils.get_tqdm_defaults()) as pbar:
                 last_progress = 0
                 for line in sub_process.stdout:
@@ -109,6 +116,8 @@ def start_process(
                         delta = current_progress - last_progress
                         pbar.update(delta)
                         last_progress = current_progress
+                    else:
+                        captured_stdout.append(line)
         elif process == "ffprobe":
             # ffprobe does not expose a numerical progress protocol.  Keep an
             # indeterminate progress indicator alive while it reads large or
@@ -126,6 +135,8 @@ def start_process(
     if stdout is None or stderr is None:
         stdout, stderr = sub_process.communicate()
 
+    if captured_stdout:
+        stdout = "\n".join(captured_stdout) + (f"\n{stdout}" if stdout else "")
     if captured_stderr:
         stderr = "\n".join(captured_stderr) + (f"\n{stderr}" if stderr else "")
 

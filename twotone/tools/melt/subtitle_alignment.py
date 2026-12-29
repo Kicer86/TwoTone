@@ -2,8 +2,9 @@
 
 import logging
 import os
-from bisect import bisect_right
+import re
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from typing import Any
 
 import pysubs2
@@ -11,7 +12,8 @@ import pysubs2
 from ..utils import files_utils, process_utils, subtitles_utils, video_utils
 from . import matching_analysis
 from .melt_common import SubtitleStreamRef, file_tracks, find_track
-from .pair_matcher import MappingRelation, SegmentsMappingResult
+from .pair_matcher import SegmentsMappingResult
+from .regional_placement import PlacementPlan
 from .track_timeline import mkvmerge_preserves_start
 
 
@@ -57,19 +59,13 @@ class SubtitleAlignment:
     def map_timestamp(
         timestamp_ms: int,
         mapping: Sequence[tuple[int, int]],
-        relation: MappingRelation,
     ) -> int:
+        """Map a source timestamp along the line through the outermost anchors."""
         if len(mapping) < 2:
             raise RuntimeError("Subtitle timeline mapping needs at least two anchors.")
 
-        if relation is MappingRelation.GLOBAL_LINEAR:
-            lhs_start, rhs_start = mapping[0]
-            lhs_end, rhs_end = mapping[-1]
-        else:
-            rhs_values = [pair[1] for pair in mapping]
-            index = min(max(0, bisect_right(rhs_values, timestamp_ms) - 1), len(mapping) - 2)
-            lhs_start, rhs_start = mapping[index]
-            lhs_end, rhs_end = mapping[index + 1]
+        lhs_start, rhs_start = mapping[0]
+        lhs_end, rhs_end = mapping[-1]
 
         rhs_span = rhs_end - rhs_start
         if rhs_span <= 0:
@@ -86,7 +82,12 @@ class SubtitleAlignment:
         source_mapping_to_video_ms: int,
         output_mapping_to_video_ms: int,
         source_description: str,
+        placement: PlacementPlan | None = None,
     ) -> None:
+        if placement is not None:
+            cls._retime_regions(content, placement, source_mapping_to_video_ms,
+                                output_mapping_to_video_ms, source_description)
+            return
         mapping = matching_analysis.strict_mapping(matching.mapping)
         if len(mapping) < 2:
             raise RuntimeError(
@@ -120,12 +121,10 @@ class SubtitleAlignment:
             mapped_start = cls.map_timestamp(
                 min(max(source_start, first_rhs), last_rhs),
                 mapping,
-                matching.relation,
             )
             mapped_end = cls.map_timestamp(
                 min(max(source_end, first_rhs), last_rhs),
                 mapping,
-                matching.relation,
             )
             event.start = mapped_start + output_mapping_to_video_ms
             event.end = mapped_end + output_mapping_to_video_ms
@@ -134,6 +133,44 @@ class SubtitleAlignment:
                     f"Cannot align {source_description}: subtitle event #{index} "
                     "has no positive duration after retiming."
                 )
+
+    @staticmethod
+    def _retime_regions(
+        content: pysubs2.SSAFile, plan: PlacementPlan, source_bias: int, output_bias: int, description: str,
+    ) -> None:
+        """Intersect cues with shared intervals. Never display text over a base gap.
+
+        Comments are never shown, so they carry no timing worth aligning.
+        """
+        events = []
+        for index, event in enumerate(content, 1):
+            if event.is_comment:
+                continue
+            start, end = Fraction(event.start - source_bias), Fraction(event.end - source_bias)
+            for region in plan.regions:
+                first = max(start, region.source_start)
+                last = min(end, region.source_end)
+                if last <= first:
+                    continue
+                was_cut = first != start or last != end
+                if (was_cut or plan.tempo != 1) and (
+                    event.effect or re.search(r"\\(?:[kK]|move|fad|t\()", event.text)
+                ):
+                    raise RuntimeError(f"Cannot split or scale timed effects in {description} event #{index}.")
+                cue = event.copy()
+                cue.start = round(plan.to_base(region, first)) + output_bias
+                cue.end = round(plan.to_base(region, last)) + output_bias
+                # ASS stores centiseconds. A cut can leave a fragment too
+                # short to store or see, but a whole cue must not vanish.
+                vanishes = (cue.end + 5) // 10 <= (cue.start + 5) // 10
+                if vanishes and was_cut:
+                    continue
+                if cue.start < 0 or vanishes:
+                    raise RuntimeError(f"Cannot represent {description} event #{index} after splitting.")
+                events.append(cue)
+        if not events:
+            raise RuntimeError(f"Cannot align {description}: no cues remain in shared content.")
+        content.events = sorted(events, key=lambda cue: cue.start)
 
     def align(
         self,
@@ -145,6 +182,7 @@ class SubtitleAlignment:
         description: str,
         source_mapping_to_video_ms: int,
         output_mapping_to_video_ms: int,
+        placement: PlacementPlan | None = None,
     ) -> tuple[SubtitleStreamRef, dict[str, Any]]:
         if mkvmerge_preserves_start(subtitle_stream.path):
             extracted_base = self.workspace.unique_file("subtitle_source")
@@ -160,7 +198,8 @@ class SubtitleAlignment:
                 process_utils.start_process(
                     "ffmpeg",
                     [
-                        "-y",
+                        # Retime source-clock cues, as with mkvextract.
+                        "-y", "-copyts",
                         "-i", subtitle_stream.path,
                         "-map", f"0:{subtitle_stream.ffprobe_stream_index}",
                         "-c:s", "ass",
@@ -185,6 +224,7 @@ class SubtitleAlignment:
             source_mapping_to_video_ms=source_mapping_to_video_ms,
             output_mapping_to_video_ms=output_mapping_to_video_ms,
             source_description=description,
+            placement=placement,
         )
         output_path = self.workspace.unique_file("aligned_subtitle", "ass")
         content.save(output_path, format_="ass", encoding="utf-8")

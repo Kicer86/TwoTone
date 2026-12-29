@@ -32,6 +32,7 @@ from .melt_common import (
 from .melt_plan import MeltGroupPlan, MeltTitlePlan
 from .pair_matcher import PairMatcher
 from .streams_picker import StreamsPicker
+from .track_timeline import TrackTimeline
 
 
 class UnsupportedMeltInputError(RuntimeError):
@@ -260,22 +261,26 @@ class MeltAnalyzer:
         }
         self._validate_supported_elements(raw_details, ids)
 
-        probe_details: dict[str, dict] = {}
+        probes: dict[str, media_analysis.MediaProbeResult] = {}
         for file in files:
             probe = self.media_analysis.probe(file)
             if probe.error is not None:
                 raise RuntimeError(probe.error)
-            probe_details[file] = probe.data
+            probes[file] = probe
         details_full = {
             file: video_utils.normalize_mkvmerge_data(
                 raw_details[file],
-                probe_info=probe_details[file],
+                probe_info=probes[file].data,
                 logger=self.logger,
             )
             for file in files
         }
         for file, details in details_full.items():
             details["chapters"] = raw_details[file].get("chapters", [])
+            primary = probes[file].primary_video_track
+            for track in details["tracks"].get("video", []):
+                if primary and primary.get("length") and track.get("ffprobe_stream_index") == primary["tid"]:
+                    track["length"] = primary["length"]
         attachments = {file: info["attachments"] for file, info in details_full.items()}
         tracks = {file: info["tracks"] for file, info in details_full.items()}
         return details_full, attachments, tracks
@@ -463,15 +468,7 @@ class MeltAnalyzer:
             file_id = ids[path]
             length = self._pick_primary_video_track(tracks[path]["video"], file_id).get("length")
 
-            if base_length is None or length is None:
-                self.logger.info(
-                    "Video alignment precheck skipped for file #%d -> base "
-                    "video #%d because a video duration is unavailable.",
-                    file_id,
-                    base_file_id,
-                )
-                issue = None
-            elif _is_length_mismatch(base_length, length):
+            if base_length is not None and length is not None and _is_length_mismatch(base_length, length):
                 self.logger.info(
                     "Video alignment required: file #%d -> base video #%d; "
                     "durations differ (%s vs %s).",
@@ -481,29 +478,27 @@ class MeltAnalyzer:
                     generic_utils.ms_to_time(base_length),
                 )
                 issue = f"Video length mismatch between #{file_id} and #{base_file_id} (use --allow-video-timeline-mismatch)."
-            else:
-                if self._videos_have_identical_timeline(
-                    base_path,
-                    path,
-                    base_file_id,
+            elif self._videos_have_identical_timeline(base_path, path, base_file_id, file_id):
+                self.logger.info(
+                    "Video alignment not required: file #%d matches base video #%d at sampled timestamps.",
                     file_id,
-                ):
-                    self.logger.info(
-                        "Video alignment not required: file #%d matches base "
-                        "video #%d at sampled timestamps.",
-                        file_id,
-                        base_file_id,
-                    )
-                    issue = None
+                    base_file_id,
+                )
+                issue = None
+            else:
+                if base_length is None or length is None:
+                    reason = "a video duration is unavailable"
+                    issue = f"Cannot verify timelines of #{file_id} and #{base_file_id} because {reason}"
                 else:
-                    self.logger.info(
-                        "Video alignment required: file #%d -> base video #%d; "
-                        "the equal-duration sample check did not confirm "
-                        "identical timelines.",
-                        file_id,
-                        base_file_id,
-                    )
-                    issue = f"Video content mismatch between #{file_id} and #{base_file_id} (use --allow-video-timeline-mismatch)."
+                    reason = "the equal-duration sample check did not confirm identical timelines"
+                    issue = f"Video content mismatch between #{file_id} and #{base_file_id}"
+                self.logger.info(
+                    "Video alignment required: file #%d -> base video #%d; %s.",
+                    file_id,
+                    base_file_id,
+                    reason,
+                )
+                issue += " (use --allow-video-timeline-mismatch)."
 
             if issue is not None:
                 requirements.append(AlignmentRequirement(path, issue))
@@ -620,9 +615,15 @@ class MeltAnalyzer:
         )
         self._print_attachments_details(ids, picked_attachments)
 
+        timeline = TrackTimeline(self.workspace, self.logger, self.media_analysis)
+        timeline.set_input_file_ids(ids)
+        preparation = timeline.plan_preparation(
+            video_streams, audio_streams, subtitle_streams, alignment_paths, chapter_source,
+        )
         # Prepare plan entity
         return replace(
             group,
+            preparation=preparation,
             video_streams=tuple(video_streams),
             audio_streams=tuple(audio_streams),
             subtitle_streams=tuple(subtitle_streams),

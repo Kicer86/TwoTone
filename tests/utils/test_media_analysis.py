@@ -2,9 +2,12 @@ import logging
 import os
 import tempfile
 import unittest
+from fractions import Fraction
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from twotone.tools.utils.video_utils import FrameObservation
+from twotone.tools.utils.media_analysis import FrameTimeline, SceneCandidate
 from twotone.tools.utils import (
     files_utils,
     generic_utils,
@@ -447,6 +450,23 @@ class MediaAnalysisSessionTest(unittest.TestCase):
             "\n".join(captured.output),
         )
 
+    def test_identity_samples_use_video_span_in_filter_time(self):
+        from common import run_ffmpeg
+
+        for audio_start in (1, 5):
+            path = os.path.join(self.temp_dir.name, f"offset-{audio_start}.mkv")
+            run_ffmpeg([
+                "-y", "-f", "lavfi", "-i", "testsrc2=s=32x32:r=25:d=3",
+                "-f", "lavfi", "-i", "sine=d=1", "-vf", "setpts=PTS+3/TB",
+                "-af", f"asetpts=PTS+{audio_start}/TB", "-fps_mode", "passthrough",
+                "-c:v", "ffv1", "-c:a", "pcm_s16le", path,
+            ], expected_path=path)
+            scan = self.session.fulfill(media_analysis.MediaAnalysisRequest(
+                path, "offset", media_analysis.MediaAnalysisFeature.IDENTITY_SAMPLES,
+            ))
+            self.assertEqual(len(scan.identity_samples), 7)
+            self.assertEqual(scan.identity_samples[-1].timestamp_ms, 5960 - min(3, audio_start) * 1000)
+
     def test_identity_samples_require_metadata_from_probe(self):
         probe = media_analysis.MediaProbeResult(
             path=os.path.realpath(self.path),
@@ -579,9 +599,9 @@ class MediaAnalysisSessionTest(unittest.TestCase):
             with open(frame_stats, "w", encoding="utf-8") as file:
                 file.write("0 0 1/1000\n1 40 1/1000\n2 80 1/1000\n")
             with open(sample_stats, "w", encoding="utf-8") as file:
-                file.write("0 0 1/1000\n1 80 1/1000\n")
+                file.write("0 0 1/1000\n2 80 1/1000\n")
             with open(scene_stats, "w", encoding="utf-8") as file:
-                file.write("0 80 1/1000\n")
+                file.write("2 80 1/1000\n")
             output_pattern = next(value for value in args if "identity_%08d.png" in value)
             for index in (1, 2):
                 with open(output_pattern.replace("%08d", f"{index:08d}"), "wb") as file:
@@ -640,7 +660,7 @@ class MediaAnalysisSessionTest(unittest.TestCase):
         self.assertEqual(result.scene_changes_at(0.3), (80,))
         self.assertEqual(
             result.scene_candidates,
-            (media_analysis.SceneCandidate(80, 0.4),),
+            (SceneCandidate(80, 0.4, FrameObservation(2, 80, Fraction(1, 1000))),),
         )
         self.assertEqual(list(result.frames), [0, 40, 80])
         self.assertEqual(
@@ -697,7 +717,7 @@ class MediaAnalysisSessionTest(unittest.TestCase):
         self.assertEqual(list(result.frames), [1_000_042])
         self.assertEqual(
             result.scene_candidates,
-            (media_analysis.SceneCandidate(1_000_042, 0.4),),
+            (SceneCandidate(1_000_042, 0.4, FrameObservation(0, 24001, Fraction(1, 24))),),
         )
         self.assertTrue(set(result.scene_changes_at(0.3)).issubset(result.frames))
 
@@ -764,9 +784,9 @@ class MediaAnalysisSessionTest(unittest.TestCase):
     def test_identity_samples_do_not_reuse_sparse_frames(self):
         samples = media_analysis.MediaAnalysisSession._build_samples(
             (0, 250, 500, 750, 1000),
-            [(0, 0), (1, 1000)],
+            FrameTimeline((FrameObservation(0, 0, Fraction(1)), FrameObservation(1, 1, Fraction(1))), None),
             ["/first.png", "/last.png"],
-            {},
+            self.path,
         )
 
         self.assertEqual(
@@ -779,13 +799,14 @@ class MediaAnalysisSessionTest(unittest.TestCase):
 
     def test_matching_scan_restores_and_updates_persistent_cache(self):
         persistent = Mock()
-        persistent.load_scene_candidates.return_value = [(80, 0.2), (120, 0.4)]
+        persistent.load_scene_candidates.return_value = (SceneCandidate(80, 0.2), SceneCandidate(120, 0.4))
         persistent.load_frame_probes.return_value = None
         self.session.set_persistent_cache(persistent)
         scanned = media_analysis.VideoScanResult(
             path=os.path.realpath(self.path),
             features=media_analysis.MediaAnalysisFeature.FRAME_TIMESTAMPS,
             frames={0: {"frame_id": 0, "path": "/temporary/sample.png"}},
+            timeline=FrameTimeline((FrameObservation(0, 0, Fraction(1, 25)),), None),
             identity_samples=(),
             decode_error=None,
         )
@@ -812,7 +833,7 @@ class MediaAnalysisSessionTest(unittest.TestCase):
         self.assertEqual(list(result.frames), [0])
         persistent.save_frame_probes.assert_called_once_with(
             os.path.realpath(self.path),
-            {0: {"frame_id": 0, "path": None}},
+            FrameTimeline((FrameObservation(0, 0, Fraction(1, 25)),), None),
         )
         persistent.save_scene_candidates.assert_not_called()
         self.assertIn(
@@ -860,7 +881,7 @@ class MediaAnalysisSessionTest(unittest.TestCase):
 
         persistent.save_scene_candidates.assert_called_once_with(
             os.path.realpath(self.path),
-            [(120, 0.4)],
+            (SceneCandidate(120, 0.4),),
         )
         persistent.save_frame_probes.assert_not_called()
 
@@ -871,10 +892,8 @@ class MediaAnalysisSessionTest(unittest.TestCase):
             logging.getLogger("PersistentMediaAnalysisTest"),
         )
         persistent = Mock()
-        persistent.load_scene_candidates.return_value = [(80, 0.2), (120, 0.4)]
-        persistent.load_frame_probes.return_value = {
-            0: {"frame_id": 0, "path": None},
-        }
+        persistent.load_scene_candidates.return_value = (SceneCandidate(80, 0.2), SceneCandidate(120, 0.4))
+        persistent.load_frame_probes.return_value = FrameTimeline((FrameObservation(0, 0, Fraction(1, 25)),), None)
         session.set_persistent_cache(persistent)
 
         with patch.object(session, "_scan") as scan:
@@ -1013,9 +1032,49 @@ class MediaAnalysisSessionTest(unittest.TestCase):
         self.assertEqual(result.scene_changes_at(0.3), (0,))
         self.assertEqual(
             result.scene_candidates,
-            (media_analysis.SceneCandidate(0, 0.4),),
+            (SceneCandidate(0, 0.4, FrameObservation(0, 0, Fraction(1, 1000))),),
         )
         self.assertEqual(len(result.identity_samples), 1)
+
+    def test_exact_starts_survive_negative_origin_and_millisecond_collision(self):
+        path = os.path.join(self.temp_dir.name, "frames.txt")
+        with open(path, "w") as file:
+            file.write("0 -2 1/10000\n1 1 1/10000\n2 2 1/10000\n")
+        entries = video_utils.read_frame_observations(path)
+        self.assertEqual([frame.pts for frame in entries], [-2, 1, 2])
+        timeline = media_analysis.FrameTimeline(entries, Fraction(-1, 10000))
+        self.assertEqual(timeline.interval(0), (Fraction(-3, 10000), Fraction(0)))
+        self.assertEqual(timeline.interval(2), (Fraction(1, 10000), None))
+        with self.assertRaisesRegex(RuntimeError, r"input.mkv.*0:v:0.*0 ms.*0.*1"):
+            timeline.legacy_frames(self.path)
+
+    def test_intervals_keep_sparse_starts_and_use_only_exact_video_end(self):
+        path = os.path.join(self.temp_dir.name, "frames.txt")
+        with open(path, "w") as file:
+            file.write("0 0 1/25\n1 4 1/25\n2 NOPTS 1/25\n3 6 1/25\n")
+        probe = self._probe_result()
+        probe.data["format"] = {"start_time": "1.25", "duration": "500"}
+        stream = probe.data["streams"][0]
+        stream.update(start_pts=1250, time_base="1/1000", duration_ts=300)
+        timeline = FrameTimeline.read(path, probe)
+        self.assertEqual(timeline.interval(0), (Fraction("1.25"), Fraction("1.41")))
+        self.assertEqual(timeline.interval(1), (Fraction("1.41"), None))
+        self.assertIsNone(timeline.interval(2))
+        self.assertEqual(timeline.interval(3), (Fraction("1.49"), Fraction("1.55")))
+        self.assertEqual(list(timeline.legacy_frames(self.path)), [0, 160, 240])
+        for duration in ("N/A", 0, 200):
+            with self.subTest(duration=duration):
+                stream["duration_ts"] = duration
+                self.assertEqual(FrameTimeline.read(path, probe).interval(-1), (Fraction("1.49"), None))
+
+    def test_identity_sample_cannot_borrow_a_nearby_frame(self):
+        with self.assertRaisesRegex(RuntimeError, "identity"):
+            timeline = FrameTimeline((FrameObservation(0, 0, Fraction(1, 10000)),), None)
+            sample = media_analysis.VideoSample(0, 0, 0, "sample.png", FrameObservation(0, 1, Fraction(1, 10000)))
+            media_analysis.VideoScanResult(
+                self.path, media_analysis.MediaAnalysisFeature.FRAME_TIMESTAMPS,
+                timeline.legacy_frames(self.path), (sample,), None, timeline=timeline,
+            )
 
     def test_frame_stats_preserve_millisecond_precision_for_long_timestamps(self):
         stats_path = os.path.join(self.temp_dir.name, "frames.txt")
@@ -1025,11 +1084,11 @@ class MediaAnalysisSessionTest(unittest.TestCase):
                 "26630 26655664 1/24000\n"
             )
 
-        entries = self.session._read_frame_entries(stats_path, correction_ms=-21)
+        entries = [(f.frame_id, f.legacy_ms(-21)) for f in video_utils.read_frame_observations(stats_path)]
 
         self.assertEqual(entries, [(26629, 1110630), (26630, 1110632)])
 
-    def test_frame_stats_discard_missing_timestamp_sentinel(self):
+    def test_frame_stats_keep_missing_timestamp_outside_playable_view(self):
         stats_path = os.path.join(self.temp_dir.name, "frames.txt")
         with open(stats_path, "w", encoding="utf-8") as file:
             file.write(
@@ -1037,7 +1096,10 @@ class MediaAnalysisSessionTest(unittest.TestCase):
                 "1 2 1/25\n"
             )
 
-        entries = self.session._read_frame_entries(stats_path, correction_ms=0)
+        timeline = FrameTimeline(video_utils.read_frame_observations(stats_path), None)
+        self.assertIsNone(timeline.entries[0].pts)
+        self.assertIsNone(timeline.interval(0))
+        entries = [(info["frame_id"], ms) for ms, info in timeline.legacy_frames(self.path).items()]
 
         self.assertEqual(entries, [(1, 80)])
 
