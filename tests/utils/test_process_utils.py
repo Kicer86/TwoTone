@@ -82,6 +82,36 @@ class StartProcessTest(unittest.TestCase):
         self.assertEqual(bar.update.call_args_list, [call(10), call(90)])
         self.assertEqual(result, process_utils.ProcessResult(1, "Warning: 'clip: 20%': problem", ""))
 
+    def test_windows_ffprobe_keeps_the_final_json_write(self):
+        def launch(command, **kwargs):
+            # Windows can lose the last stdio write even with exit code zero.
+            process = Mock(returncode=0)
+            output = '{"streams": [], "format": {}'
+            if "-o" in command and command[command.index("-o") + 1] == "pipe:1":
+                output += "\n}\n"
+            process.communicate.return_value = (output, "")
+            return process
+
+        with patch.object(process_utils.platform, "system", return_value="Windows"), \
+             patch.object(process_utils.subprocess, "Popen", side_effect=launch) as popen:
+            info = video_utils.get_video_full_info("output.mkv")
+
+        self.assertEqual(info, {"streams": [], "format": {}})
+        popen.assert_called_once()
+
+    def test_ffprobe_preserves_explicit_output_and_other_platforms(self):
+        for system, output in (("Windows", ["-o", "packets.txt"]), ("Linux", [])):
+            process = Mock(returncode=0)
+            process.communicate.return_value = ("", "")
+            with self.subTest(system=system), \
+                 patch.object(process_utils.platform, "system", return_value=system), \
+                 patch.object(process_utils.os, "setsid", create=True), \
+                 patch.object(process_utils.subprocess, "Popen", return_value=process) as popen:
+                process_utils.start_process("ffprobe", ["-show_packets", *output, "input.mkv"])
+                self.assertEqual(popen.call_args.args[0], [
+                    "ffprobe", "-hide_banner", "-show_packets", *output, "input.mkv",
+                ])
+
     def test_ffprobe_progress_drains_output_while_process_is_running(self):
         process = Mock(returncode=0)
         process.communicate.side_effect = [

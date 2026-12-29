@@ -41,6 +41,12 @@ def start_process(
         if opt not in args:
             args.insert(0, opt)
 
+    windows = platform.system() == "Windows"
+    if windows and process == "ffprobe" and "-o" not in args:
+        # Windows can lose the final stdio buffer on exit. AVIO flushes it
+        # explicitly while still writing to the same stdout pipe.
+        args = ["-o", "pipe:1", *args]
+
     if show_progress and process == "ffmpeg":
         args = ["-progress", "pipe:2", "-nostats", *args]
 
@@ -59,7 +65,7 @@ def start_process(
         "cwd": cwd,
     }
 
-    if platform.system() == "Windows":
+    if windows:
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         popen_kwargs["preexec_fn"] = os.setsid
