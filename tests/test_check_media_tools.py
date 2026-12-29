@@ -154,6 +154,15 @@ class TestCommand(unittest.TestCase):
             code = checks.main(["--work-dir", str(self.root), *args])
         return code, output.getvalue()
 
+    def test_windows_probe_uses_avio_for_json(self):
+        tools = checks.Toolbox({"ffprobe": "ffprobe.exe"}, self.root)
+        with patch.object(checks.os, "name", "nt"), \
+             patch.object(checks.subprocess, "run", return_value=Mock(returncode=0, stdout=b'{"packets": []}')):
+            tools.probe("input.mkv", "packets", "packet=pts")
+        command, = tools.commands
+        self.assertIn("-o", command)
+        self.assertEqual(command[command.index("-o") + 1], "pipe:1")
+
     @parameterized.expand([
         ("sequential", (), [0, 1], [0, 2], 1),
         ("seek_origin", ("-ss", "2.76"), [48, 69], [1, 21], 0),

@@ -111,8 +111,10 @@ class Toolbox:
         return self.run("ffmpeg", "-v", "error", "-nostdin", "-y", *args).stdout
 
     def probe(self, path: str, section: str, entries: str, *args: str) -> list[dict[str, Any]]:
+        # Use AVIO on Windows so ffprobe flushes the JSON footer before exit.
+        output = ("-o", "pipe:1") if os.name == "nt" else ()
         result = self.run(
-            "ffprobe", "-v", "error", *args, f"-show_{section}", "-show_entries", entries, "-of", "json", path,
+            "ffprobe", *output, "-v", "error", *args, f"-show_{section}", "-show_entries", entries, "-of", "json", path,
         )
         return json.loads(result.stdout)[section]
 
